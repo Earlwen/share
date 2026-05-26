@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Backup Tool</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jsdiff/5.1.0/diff.min.js"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f4f7f6;
+            margin: 0;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        header {
+            background-color: #333;
+            color: white;
+            padding: 1rem 2rem;
+            text-align: left;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        header h1 {
+            margin: 0;
+            font-size: 1.5rem;
+        }
+        .main-content {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: 2rem;
+            gap: 1.5rem;
+            align-items: center;
+        }
+        .form-section {
+            margin-top: 0;
+        }
+        .form-section, .history-panel {
+            background: white;
+            padding: 2rem;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+            width: 90%;
+            margin-bottom: 2rem;
+        }
+        .history-panel h2, .comparison-panel h2 {
+            margin: 0;
+            font-size: 1.25rem;
+            color: #333;
+            text-align: center;
+        }
+        .comparison-panel {
+            background: white;
+            padding: 2rem;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+            display: none;
+            flex-direction: column;
+            gap: 1.5rem;
+            width: 90%;
+            height: 600px;
+        }
+        .history-panel .history-controls {
+            justify-content: center;
+            flex-wrap: wrap;
+            gap: 2rem;
+        }
+        .history-select-group {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+            align-items: center;
+        }
+        .history-select-label {
+            font-size: 0.8rem;
+            color: #666;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+        /* Modal Styles */
+        .modal-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(0, 0, 0, 0.7);
+            display: none;
+            justify-content: center;
+            align-items: center;
+            z-index: 2000;
+            backdrop-filter: blur(4px);
+        }
+        .modal-container {
+            background: white;
+            width: 90%;
+            height: 90%;
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.2);
+            position: relative;
+        }
+        .modal-header {
+            padding: 1rem 1.5rem;
+            background: #f8f9fa;
+            border-bottom: 1px solid #dee2e6;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .modal-header h2 {
+            margin: 0;
+            font-size: 1.25rem;
+            color: #333;
+        }
+        .close-modal {
+            background: none;
+            border: none;
+            font-size: 1.5rem;
+            cursor: pointer;
+            color: #666;
+            padding: 0.5rem;
+            line-height: 1;
+            transition: color 0.2s;
+        }
+        .close-modal:hover {
+            color: #f44336;
+        }
+        .form-row {
+            display: flex;
+            gap: 1rem;
+            align-items: flex-end;
+            flex-wrap: wrap;
+        }
+        .form-group {
+            flex: 1;
+            min-width: 200px;
+        }
+        .form-group.full-width {
+            flex: none;
+            width: 100%;
+        }
+        label {
+            display: block;
+            margin-bottom: 0.5rem;
+            color: #666;
+            font-weight: 600;
+        }
+        input, textarea {
+            width: 100%;
+            padding: 0.6rem;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            box-sizing: border-box;
+            font-size: 0.9rem;
+        }
+        textarea {
+            resize: vertical;
+            min-height: 80px;
+            font-family: inherit;
+        }
+        button {
+            padding: 0.6rem 2rem;
+            background-color: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 1rem;
+            transition: background-color 0.3s;
+            height: 38px;
+        }
+        button:hover {
+            background-color: #45a049;
+        }
+        button:disabled {
+            background-color: #ccc;
+        }
+        .result-section {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: 1.5rem;
+            overflow: hidden;
+        }
+        .result-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1rem;
+        }
+        .history-controls {
+            display: flex;
+            gap: 0.5rem;
+            align-items: center;
+        }
+        .searchable-select {
+            position: relative;
+            min-width: 300px;
+        }
+        #historySearch {
+            width: 100%;
+            padding: 0.4rem 2rem 0.4rem 0.6rem;
+            border-radius: 4px;
+            border: 1px solid #ddd;
+            font-size: 0.85rem;
+            box-sizing: border-box;
+            background-color: white;
+            cursor: text;
+        }
+        .searchable-select::after {
+            content: "▼";
+            position: absolute;
+            right: 0.6rem;
+            top: 50%;
+            transform: translateY(-50%);
+            font-size: 0.6rem;
+            color: #666;
+            pointer-events: none;
+        }
+        .options-list {
+            position: absolute;
+            top: 100%;
+            left: 0;
+            right: 0;
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            margin-top: 2px;
+            max-height: 300px;
+            overflow-y: auto;
+            z-index: 1000;
+            display: none;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        .option-item {
+            padding: 0.6rem;
+            font-size: 0.85rem;
+            cursor: pointer;
+            border-bottom: 1px solid #f0f0f0;
+            color: #333;
+        }
+        .option-item:last-child {
+            border-bottom: none;
+        }
+        .option-item:hover {
+            background-color: #f4f7f6;
+        }
+        .option-item.selected {
+            background-color: #e8f5e9;
+            color: #2e7d32;
+        }
+        .history-controls button {
+            height: 32px;
+            padding: 0 1rem;
+            font-size: 0.85rem;
+            background-color: #2196F3;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .history-controls button:hover {
+            background-color: #1976D2;
+        }
+        #result-container {
+            flex: 1;
+            display: flex;
+            gap: 1rem;
+            overflow: hidden;
+        }
+        #result, #compare-result {
+            flex: 1;
+            padding: 0;
+            background-color: #1e1e1e;
+            color: #d4d4d4;
+            border-radius: 4px;
+            white-space: pre;
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            overflow-y: auto;
+            border-left: 4px solid #4CAF50;
+            font-size: 0.9rem;
+            display: none;
+        }
+        .diff-line {
+            display: block;
+            padding: 0 1rem;
+            min-height: 1.2rem;
+        }
+        .diff-added {
+            background-color: rgba(46, 160, 67, 0.25);
+            color: #7ee787;
+        }
+        .diff-added-empty {
+            background-color: rgba(46, 160, 67, 0.1);
+        }
+        .diff-added::before {
+            content: "+";
+            position: absolute;
+            left: 0.2rem;
+            color: #7ee787;
+        }
+        .diff-removed {
+            background-color: rgba(248, 81, 73, 0.25);
+            color: #ffa198;
+        }
+        .diff-removed-empty {
+            background-color: rgba(248, 81, 73, 0.1);
+        }
+        .diff-removed::before {
+            content: "-";
+            position: absolute;
+            left: 0.2rem;
+            color: #ffa198;
+        }
+        .diff-line {
+            position: relative;
+        }
+        #compare-result {
+            border-left-color: #2196F3;
+        }
+        .comparison-label {
+            font-size: 0.75rem;
+            color: #888;
+            margin-bottom: 0.3rem;
+            text-transform: uppercase;
+        }
+        .view-panel {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        .error {
+            border-left-color: #f44336 !important;
+            color: #f44336 !important;
+        }
+        .loading {
+            text-align: center;
+            display: none;
+            padding: 1rem;
+            color: #666;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>One-Click Backup Tool</h1>
+    </header>
+
+    <div class="main-content">
+        <div class="form-section">
+            <div class="form-row">
+                <div class="form-group full-width">
+                    <label for="machine_name">Machine Names / IP Addresses (separated by commas or newlines)</label>
+                    <textarea id="machine_name" placeholder="Enter machine names or IP addresses, separated by commas or one per line"></textarea>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="username">Username</label>
+                    <input type="text" id="username" placeholder="Enter username">
+                </div>
+                <div class="form-group">
+                    <label for="password">Password</label>
+                    <input type="password" id="password" placeholder="Enter password">
+                </div>
+                <div class="form-group">
+                    <label for="incident_number">Incident Number</label>
+                    <input type="text" id="incident_number" placeholder="e.g. INC12345">
+                </div>
+            </div>
+            <div class="form-row" style="justify-content: center; margin-top: 1rem;">
+                <button id="runBtn" style="width: 200px; height: 45px; font-size: 1.1rem;">Backup</button>
+            </div>
+        </div>
+
+        <div class="history-panel">
+            <h2>Availability History & Comparison</h2>
+            <div class="history-controls">
+                <div class="history-select-group">
+                    <div class="history-select-label">Left Side</div>
+                    <div class="searchable-select">
+                        <input type="text" id="historySearchLeft" placeholder="Select history..." autocomplete="off">
+                        <div class="options-list" id="optionsListLeft"></div>
+                    </div>
+                </div>
+                <div class="history-select-group">
+                    <div class="history-select-label">Right Side</div>
+                    <div class="searchable-select">
+                        <input type="text" id="historySearchRight" placeholder="Select history..." autocomplete="off">
+                        <div class="options-list" id="optionsListRight"></div>
+                    </div>
+                </div>
+                <div class="history-select-group">
+                    <div class="history-select-label" style="visibility: hidden;">Action</div>
+                    <button id="compareBtnMain" disabled style="background-color: #2196F3;">Compare Results</button>
+                </div>
+             </div>
+         </div>
+
+         <div class="comparison-panel" id="comparisonPanelMain">
+            <h2>Comparison Results</h2>
+            <div class="result-section">
+                <div id="result-container-main" style="display: flex; gap: 1rem; flex: 1; overflow: hidden;">
+                    <div class="view-panel">
+                        <div class="comparison-label" id="labelLeftMain">Left Selection</div>
+                        <div id="compare-result-left" style="flex: 1; background-color: #1e1e1e; color: #d4d4d4; border-radius: 4px; white-space: pre; font-family: monospace; overflow-y: auto; border-left: 4px solid #2196F3; padding: 1rem;"></div>
+                    </div>
+                    <div class="view-panel">
+                        <div class="comparison-label" id="labelRightMain">Right Selection</div>
+                        <div id="compare-result-right" style="flex: 1; background-color: #1e1e1e; color: #d4d4d4; border-radius: 4px; white-space: pre; font-family: monospace; overflow-y: auto; border-left: 4px solid #4CAF50; padding: 1rem;"></div>
+                    </div>
+                </div>
+            </div>
+         </div>
+     </div>
+
+    <!-- Modal for Execution Output & History -->
+    <div class="modal-overlay" id="modalOverlay">
+        <div class="modal-container">
+            <div class="modal-header">
+                <h2>Backup Result</h2>
+                <div class="history-controls" style="margin-left: 2rem; flex: 1;">
+                    <div class="searchable-select">
+                        <input type="text" id="historySearch" placeholder="Search and select history..." autocomplete="off">
+                        <div class="options-list" id="optionsList"></div>
+                    </div>
+                    <button id="compareBtn" disabled>Compare</button>
+                </div>
+                <button class="close-modal" id="closeModal">&times;</button>
+            </div>
+            <div class="result-section">
+                <div class="loading" id="loading">
+                    Backing up, please wait...
+                </div>
+                <div id="result-container">
+                    <div class="view-panel" id="compare-panel" style="display:none">
+                        <div class="comparison-label" id="compare-label">Historical Result (Old)</div>
+                        <div id="compare-result"></div>
+                    </div>
+                    <div class="view-panel" id="current-panel">
+                        <div class="comparison-label" id="current-label" style="display:none">Current Result (New)</div>
+                        <div id="result"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const runBtn = document.getElementById('runBtn');
+        const resultDiv = document.getElementById('result');
+        const loadingDiv = document.getElementById('loading');
+        
+        const modalOverlay = document.getElementById('modalOverlay');
+        const closeModal = document.getElementById('closeModal');
+        
+        const historySearch = document.getElementById('historySearch');
+        const optionsList = document.getElementById('optionsList');
+        
+        const historySearchLeft = document.getElementById('historySearchLeft');
+        const optionsListLeft = document.getElementById('optionsListLeft');
+        const historySearchRight = document.getElementById('historySearchRight');
+        const optionsListRight = document.getElementById('optionsListRight');
+        const compareBtnMain = document.getElementById('compareBtnMain');
+        const comparisonPanelMain = document.getElementById('comparisonPanelMain');
+        const compareResultLeft = document.getElementById('compare-result-left');
+        const compareResultRight = document.getElementById('compare-result-right');
+        const labelLeftMain = document.getElementById('labelLeftMain');
+        const labelRightMain = document.getElementById('labelRightMain');
+
+        const compareBtn = document.getElementById('compareBtn');
+        const compareResultDiv = document.getElementById('compare-result');
+        const comparePanel = document.getElementById('compare-panel');
+        const currentLabel = document.getElementById('current-label');
+
+        let executionHistory = [];
+        let currentResult = null;
+        let selectedHistoryIndex = null;
+        let selectedIndexLeft = null;
+        let selectedIndexRight = null;
+
+        async function loadHistory() {
+            try {
+                const response = await fetch('/api/history');
+                if (response.ok) {
+                    executionHistory = await response.json();
+                    updateHistoryDropdown();
+                    updateMainDropdowns();
+                }
+            } catch (error) {
+                console.error('Failed to load history:', error);
+            }
+        }
+
+        function renderSideBySideDiff(oldStr, newStr, oldContainer, newContainer) {
+            const diff = Diff.diffLines(oldStr, newStr);
+            oldContainer.innerHTML = '';
+            newContainer.innerHTML = '';
+            
+            diff.forEach((part) => {
+                const lines = part.value.split('\n');
+                if (lines[lines.length - 1] === '') lines.pop();
+
+                if (part.added) {
+                    lines.forEach(line => {
+                        const lineSpan = document.createElement('span');
+                        lineSpan.className = 'diff-line diff-added';
+                        lineSpan.textContent = line;
+                        newContainer.appendChild(lineSpan);
+                        
+                        const placeholder = document.createElement('span');
+                        placeholder.className = 'diff-line diff-added-empty';
+                        placeholder.innerHTML = '&nbsp;';
+                        oldContainer.appendChild(placeholder);
+                    });
+                } else if (part.removed) {
+                    lines.forEach(line => {
+                        const lineSpan = document.createElement('span');
+                        lineSpan.className = 'diff-line diff-removed';
+                        lineSpan.textContent = line;
+                        oldContainer.appendChild(lineSpan);
+
+                        const placeholder = document.createElement('span');
+                        placeholder.className = 'diff-line diff-removed-empty';
+                        placeholder.innerHTML = '&nbsp;';
+                        newContainer.appendChild(placeholder);
+                    });
+                } else {
+                    lines.forEach(line => {
+                        const oldLine = document.createElement('span');
+                        oldLine.className = 'diff-line';
+                        oldLine.textContent = line;
+                        oldContainer.appendChild(oldLine);
+
+                        const newLine = document.createElement('span');
+                        newLine.className = 'diff-line';
+                        newLine.textContent = line;
+                        newContainer.appendChild(newLine);
+                    });
+                }
+            });
+        }
+
+        function updateMainDropdowns(side, filterText = '') {
+            const list = side === 'left' ? optionsListLeft : optionsListRight;
+            const input = side === 'left' ? historySearchLeft : historySearchRight;
+            const currentSelectedIndex = side === 'left' ? selectedIndexLeft : selectedIndexRight;
+            
+            if (!side) {
+                updateMainDropdowns('left');
+                updateMainDropdowns('right');
+                return;
+            }
+
+            list.innerHTML = '';
+            
+            const filteredHistory = executionHistory.filter(item => {
+                const text = `${item.timestamp} - ${item.machine} (${item.incident})`;
+                return !filterText || text.toLowerCase().includes(filterText.toLowerCase());
+            });
+
+            if (filteredHistory.length === 0) {
+                const noResults = document.createElement('div');
+                noResults.className = 'option-item';
+                noResults.textContent = 'No results found';
+                list.appendChild(noResults);
+            } else {
+                filteredHistory.forEach((item) => {
+                    const option = document.createElement('div');
+                    option.className = 'option-item';
+                    const originalIndex = executionHistory.indexOf(item);
+                    
+                    if (currentSelectedIndex === originalIndex) {
+                        option.classList.add('selected');
+                    }
+                    
+                    option.textContent = `${item.timestamp} - ${item.machine} (${item.incident})`;
+                    option.onclick = () => {
+                        if (side === 'left') {
+                            selectedIndexLeft = originalIndex;
+                        } else {
+                            selectedIndexRight = originalIndex;
+                        }
+                        input.value = option.textContent;
+                        list.style.display = 'none';
+                        compareBtnMain.disabled = (selectedIndexLeft === null || selectedIndexRight === null);
+                        updateMainDropdowns(side);
+                    };
+                    list.appendChild(option);
+                });
+            }
+        }
+
+        historySearchLeft.addEventListener('focus', () => {
+            optionsListLeft.style.display = 'block';
+            optionsListRight.style.display = 'none';
+            updateMainDropdowns('left', historySearchLeft.value);
+        });
+
+        historySearchRight.addEventListener('focus', () => {
+            optionsListRight.style.display = 'block';
+            optionsListLeft.style.display = 'none';
+            updateMainDropdowns('right', historySearchRight.value);
+        });
+
+        historySearchLeft.addEventListener('input', (e) => {
+            updateMainDropdowns('left', e.target.value);
+            selectedIndexLeft = null;
+            compareBtnMain.disabled = true;
+        });
+
+        historySearchRight.addEventListener('input', (e) => {
+            updateMainDropdowns('right', e.target.value);
+            selectedIndexRight = null;
+            compareBtnMain.disabled = true;
+        });
+
+        compareBtnMain.addEventListener('click', () => {
+            if (selectedIndexLeft === null || selectedIndexRight === null) return;
+            
+            const leftItem = executionHistory[selectedIndexLeft];
+            const rightItem = executionHistory[selectedIndexRight];
+            
+            labelLeftMain.textContent = `Result 1: ${leftItem.timestamp} (${leftItem.machine})`;
+            labelRightMain.textContent = `Result 2: ${rightItem.timestamp} (${rightItem.machine})`;
+            
+            comparisonPanelMain.style.display = 'flex';
+            renderSideBySideDiff(leftItem.output, rightItem.output, compareResultLeft, compareResultRight);
+            
+            comparisonPanelMain.scrollIntoView({ behavior: 'smooth' });
+        });
+
+        function updateHistoryDropdown(filterText = '') {
+             optionsList.innerHTML = '';
+             
+             const filteredHistory = executionHistory.filter(item => {
+                 const text = `${item.timestamp} - ${item.machine} (${item.incident})`;
+                 return !filterText || text.toLowerCase().includes(filterText.toLowerCase());
+             });
+
+             if (filteredHistory.length === 0) {
+                 const noResults = document.createElement('div');
+                 noResults.className = 'option-item';
+                 noResults.textContent = 'No results found';
+                 optionsList.appendChild(noResults);
+             } else {
+                 filteredHistory.forEach((item) => {
+                     const option = document.createElement('div');
+                     option.className = 'option-item';
+                     const originalIndex = executionHistory.indexOf(item);
+                     
+                     if (selectedHistoryIndex === originalIndex) {
+                         option.classList.add('selected');
+                     }
+                     
+                     option.textContent = `${item.timestamp} - ${item.machine} (${item.incident})`;
+                     option.onclick = () => {
+                         selectedHistoryIndex = originalIndex;
+                         historySearch.value = option.textContent;
+                         optionsList.style.display = 'none';
+                         compareBtn.disabled = !currentResult;
+                         updateHistoryDropdown();
+                     };
+                     optionsList.appendChild(option);
+                 });
+             }
+        }
+
+        historySearch.addEventListener('focus', () => {
+            optionsList.style.display = 'block';
+            updateHistoryDropdown(historySearch.value);
+        });
+
+        historySearch.addEventListener('input', (e) => {
+            optionsList.style.display = 'block';
+            updateHistoryDropdown(e.target.value);
+            selectedHistoryIndex = null;
+            compareBtn.disabled = true;
+        });
+
+        document.addEventListener('click', (e) => {
+            if (!e.target.closest('.searchable-select')) {
+                optionsList.style.display = 'none';
+                optionsListLeft.style.display = 'none';
+                optionsListRight.style.display = 'none';
+            }
+        });
+
+        compareBtn.addEventListener('click', () => {
+            if (selectedHistoryIndex === null) return;
+            const historicalItem = executionHistory[selectedHistoryIndex];
+            
+            comparePanel.style.display = 'flex';
+            currentLabel.style.display = 'block';
+            compareResultDiv.style.display = 'block';
+            
+            renderSideBySideDiff(historicalItem.output, currentResult, compareResultDiv, resultDiv);
+        });
+
+        closeModal.onclick = () => {
+            modalOverlay.style.display = 'none';
+        };
+
+        window.onclick = (event) => {
+            if (event.target == modalOverlay) {
+                modalOverlay.style.display = 'none';
+            }
+        };
+
+        runBtn.addEventListener('click', async () => {
+            const username = document.getElementById('username').value;
+            const password = document.getElementById('password').value;
+            const incident_number = document.getElementById('incident_number').value;
+            const machine_names_raw = document.getElementById('machine_name').value;
+            const machine_names = machine_names_raw.split(/[,\n]/).map(m => m.trim()).filter(m => m !== '');
+
+            if (!username || !password || !incident_number || machine_names.length === 0) {
+                alert('Please fill in all fields (including Incident Number)');
+                return;
+            }
+
+            runBtn.disabled = true;
+            modalOverlay.style.display = 'flex';
+            resultDiv.style.display = 'none';
+            resultDiv.classList.remove('error');
+            loadingDiv.style.display = 'block';
+            comparePanel.style.display = 'none';
+            currentLabel.style.display = 'none';
+
+            try {
+                const response = await fetch('/api/run-script', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({ username, password, machine_names, incident_number }),
+                });
+
+                const data = await response.json();
+                
+                loadingDiv.style.display = 'none';
+                resultDiv.style.display = 'block';
+
+                if (response.ok) {
+                    resultDiv.textContent = data.output;
+                    currentResult = data.output;
+                    
+                    executionHistory.unshift({
+                        timestamp: new Date().toLocaleString(),
+                        user: username,
+                        machine: machine_names.join(', '),
+                        output: data.output,
+                        incident: incident_number
+                    });
+                    
+                    if (executionHistory.length > 20) executionHistory.pop();
+                    
+                    updateHistoryDropdown();
+                    compareBtn.disabled = (selectedHistoryIndex === null);
+                } else {
+                    resultDiv.textContent = 'Error: ' + (data.detail || 'Unknown error occurred');
+                    resultDiv.classList.add('error');
+                    currentResult = null;
+                    compareBtn.disabled = true;
+                }
+            } catch (error) {
+                loadingDiv.style.display = 'none';
+                resultDiv.style.display = 'block';
+                resultDiv.textContent = 'Connection Error: ' + error.message;
+                resultDiv.classList.add('error');
+                currentResult = null;
+                compareBtn.disabled = true;
+            } finally {
+                runBtn.disabled = false;
+            }
+        });
+
+        loadHistory();
+    </script>
+</body>
+</html>
