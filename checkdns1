@@ -1,0 +1,182 @@
+﻿#requires -Version 5.1
+
+$domains   = @('cnn.com', 'bbc.com', 'ip111.cn')
+$dnsServers = @('1.1.1.1', '8.8.8.8')
+
+$scriptDir = if ($PSScriptRoot) {
+    $PSScriptRoot
+} elseif ($MyInvocation.MyCommand.Path) {
+    Split-Path -Parent $MyInvocation.MyCommand.Path
+} else {
+    (Get-Location).Path
+}
+
+$reportPath = Join-Path -Path $scriptDir -ChildPath 'dns_resolve_report.html'
+
+function ConvertTo-HtmlText {
+    param([AllowNull()][string]$Text)
+    if ($null -eq $Text) { return '' }
+    return [System.Net.WebUtility]::HtmlEncode([string]$Text)
+}
+
+if (-not (Get-Command Resolve-DnsName -ErrorAction SilentlyContinue)) {
+    $fallback = @(
+        '<!DOCTYPE html>',
+        '<html lang="zh-CN"><head><meta charset="utf-8"><title>DNS 检查失败</title></head><body>',
+        '<h1>DNS 检查失败</h1>',
+        '<p>当前系统缺少 Resolve-DnsName cmdlet，无法执行 DNS 查询。</p>',
+        '</body></html>'
+    )
+    Set-Content -LiteralPath $reportPath -Value ($fallback -join [Environment]::NewLine) -Encoding UTF8
+    throw "Resolve-DnsName cmdlet 不可用，已生成错误报告：$reportPath"
+}
+
+function Resolve-DnsRecord {
+    param(
+        [Parameter(Mandatory = $true)][string]$Domain,
+        [Parameter(Mandatory = $true)][string]$Server
+    )
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $ipAddresses = New-Object System.Collections.Generic.List[string]
+    $aliases = New-Object System.Collections.Generic.List[string]
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    try {
+        $answer = @(Resolve-DnsName -Name $Domain -Server $Server -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop)
+        foreach ($record in $answer) {
+            if ($record.Type -eq 'A' -and $record.IPAddress) {
+                [void]$ipAddresses.Add([string]$record.IPAddress)
+            } elseif ($record.Type -eq 'CNAME' -and $record.NameHost) {
+                [void]$aliases.Add([string]$record.NameHost)
+            }
+        }
+    } catch {
+        [void]$errors.Add('A 记录查询：' + $_.Exception.Message)
+    }
+
+    if ($ipAddresses.Count -eq 0) {
+        try {
+            $answer6 = @(Resolve-DnsName -Name $Domain -Server $Server -Type AAAA -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop)
+            foreach ($record in $answer6) {
+                if ($record.Type -eq 'AAAA' -and $record.IPAddress) {
+                    [void]$ipAddresses.Add([string]$record.IPAddress)
+                } elseif ($record.Type -eq 'CNAME' -and $record.NameHost) {
+                    [void]$aliases.Add([string]$record.NameHost)
+                }
+            }
+        } catch {
+            [void]$errors.Add('AAAA 记录查询：' + $_.Exception.Message)
+        }
+    }
+
+    $stopwatch.Stop()
+    $success = $ipAddresses.Count -gt 0
+    $ips = @($ipAddresses | Select-Object -Unique)
+    $names = @($aliases | Select-Object -Unique)
+
+    if ($success) {
+        $detail = "解析成功，获得 $($ips.Count) 个 IP 地址。"
+    } else {
+        $detail = '解析失败。' + (($errors | Select-Object -Unique) -join '；')
+    }
+
+    [pscustomobject]@{
+        Domain      = $Domain
+        Server      = $Server
+        Success     = $success
+        Status      = if ($success) { '成功' } else { '失败' }
+        IPAddresses = $ips
+        Aliases     = $names
+        Detail      = $detail
+        ElapsedMs   = $stopwatch.ElapsedMilliseconds
+    }
+}
+
+$results = foreach ($domain in $domains) {
+    foreach ($server in $dnsServers) {
+        Resolve-DnsRecord -Domain $domain -Server $server
+    }
+}
+
+$total = @($results).Count
+$successCount = @($results | Where-Object { $_.Success }).Count
+$failureCount = $total - $successCount
+$generatedAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+
+$tableRows = foreach ($result in $results) {
+    $rowClass = if ($result.Success) { 'ok' } else { 'bad' }
+    $ipText = if ($result.IPAddresses.Count -gt 0) {
+        (($result.IPAddresses | ForEach-Object { ConvertTo-HtmlText $_ }) -join '<br />')
+    } else {
+        '-'
+    }
+    $aliasText = if ($result.Aliases.Count -gt 0) {
+        (($result.Aliases | ForEach-Object { ConvertTo-HtmlText $_ }) -join '<br />')
+    } else {
+        '-'
+    }
+
+    @"
+        <tr>
+            <td>$(ConvertTo-HtmlText $result.Domain)</td>
+            <td>$(ConvertTo-HtmlText $result.Server)</td>
+            <td><span class="badge $rowClass">$(ConvertTo-HtmlText $result.Status)</span></td>
+            <td>$ipText</td>
+            <td>$aliasText</td>
+            <td class="detail">$(ConvertTo-HtmlText $result.Detail)</td>
+            <td>$($result.ElapsedMs) ms</td>
+        </tr>
+"@
+}
+
+$html = @()
+$html += '<!DOCTYPE html>'
+$html += '<html lang="zh-CN">'
+$html += '<head>'
+$html += '<meta charset="utf-8">'
+$html += '<meta name="viewport" content="width=device-width, initial-scale=1">'
+$html += '<title>DNS 解析检查报告</title>'
+$html += '<style>'
+$html += @'
+    body { font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif; margin: 32px; background: #f6f8fb; color: #1f2937; }
+    h1 { margin: 0 0 8px; font-size: 26px; }
+    .subtitle { color: #6b7280; margin-bottom: 24px; }
+    .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px 20px; min-width: 150px; box-shadow: 0 1px 3px rgba(0,0,0,.04); }
+    .card .label { font-size: 12px; color: #6b7280; }
+    .card .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden; }
+    th, td { padding: 12px 14px; border-bottom: 1px solid #e5e7eb; text-align: left; vertical-align: top; font-size: 14px; }
+    th { background: #f3f4f6; font-weight: 700; }
+    tr:last-child td { border-bottom: none; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .badge.ok { background: #dcfce7; color: #166534; }
+    .badge.bad { background: #fee2e2; color: #991b1b; }
+    .detail { color: #4b5563; max-width: 420px; }
+    .footer { margin-top: 20px; color: #9ca3af; font-size: 12px; }
+'@
+$html += '</style>'
+$html += '</head>'
+$html += '<body>'
+$html += '<h1>DNS 解析检查报告</h1>'
+$html += "<div class=`"subtitle`">检查域名：$($domains -join ', ')　DNS 服务器：$($dnsServers -join ', ')　生成时间：$generatedAt</div>"
+$html += '<div class="summary">'
+$html += "<div class=`"card`"><div class=`"label`">检查总数</div><div class=`"value`">$total</div></div>"
+$html += "<div class=`"card`"><div class=`"label`">成功</div><div class=`"value`" style=`"color:#166534`">$successCount</div></div>"
+$html += "<div class=`"card`"><div class=`"label`">失败</div><div class=`"value`" style=`"color:#991b1b`">$failureCount</div></div>"
+$html += '</div>'
+$html += '<table>'
+$html += '<thead><tr><th>域名</th><th>DNS 服务器</th><th>状态</th><th>解析结果</th><th>CNAME</th><th>说明</th><th>耗时</th></tr></thead>'
+$html += '<tbody>'
+$html += ($tableRows -join [Environment]::NewLine)
+$html += '</tbody>'
+$html += '</table>'
+$html += '<div class="footer">查询类型：优先 A 记录，若无 A 记录则查询 AAAA 记录。报告由 PowerShell 脚本生成。</div>'
+$html += '</body>'
+$html += '</html>'
+
+Set-Content -LiteralPath $reportPath -Value ($html -join [Environment]::NewLine) -Encoding UTF8
+
+Write-Host "DNS 检查完成：$reportPath"
+Write-Host "成功：$successCount，失败：$failureCount"
