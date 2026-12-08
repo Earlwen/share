@@ -20,6 +20,8 @@ param(
 
   [string] $ResultStamp = '',
 
+  [switch] $AllowProfileDir,
+
   [switch] $SkipPacketCapture
 )
 
@@ -655,14 +657,24 @@ function New-BrowserArtifacts {
     [string] $NetLog,
     [string] $Har,
     [int] $Port,
-    [int] $Seconds
+    [int] $Seconds,
+    [switch] $AllowProfileDir
   )
 
   $ws = $null
   $proc = $null
 
   try {
-    $profile = Join-Path (Split-Path $NetLog) ('profile_' + (Get-Random))
+    $profileArg = $null
+    if ($AllowProfileDir) {
+      $profile = Join-Path (Split-Path $NetLog) ('profile_' + (Get-Random))
+      New-Item -ItemType Directory -Path $profile -Force | Out-Null
+      $profileArg = "--user-data-dir=$profile"
+      Write-Process "浏览器 profile 目录：显式允许（$profile）"
+    }
+    else {
+      Write-Process "浏览器 profile 目录：禁止（默认）"
+    }
 
     $args = @(
       '--headless=new'
@@ -670,7 +682,13 @@ function New-BrowserArtifacts {
       '--no-first-run'
       '--no-default-browser-check'
       '--disable-extensions'
-      "--user-data-dir=$profile"
+    )
+
+    if ($profileArg) {
+      $args += $profileArg
+    }
+
+    $args += @(
       "--remote-debugging-port=$Port"
       "--remote-allow-origins=*"
       "--log-net-log=$NetLog"
@@ -1569,6 +1587,9 @@ function Invoke-MultiSiteDiagnosis {
     if ($SkipPacketCapture) {
       $childArgs += '-SkipPacketCapture'
     }
+    if ($AllowProfileDir) {
+      $childArgs += '-AllowProfileDir'
+    }
 
     & powershell @childArgs
 
@@ -1725,7 +1746,8 @@ try {
         -NetLog $netGenerate `
         -Har $harGenerate `
         -Port $DebugPort `
-        -Seconds ([math]::Max(10, $CaptureSeconds - 4))
+        -Seconds ([math]::Max(10, $CaptureSeconds - 4)) `
+        -AllowProfileDir:$AllowProfileDir
       Write-Process "浏览器采集结束"
     }
     else {
