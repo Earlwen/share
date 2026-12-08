@@ -2,11 +2,12 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true, Position = 0)]
-  [string] $Url,
+  [Alias('Urls')]
+  [string[]] $Url,
 
-  [string] $HarPath,
+  [string[]] $HarPath,
 
-  [string] $NetLogPath,
+  [string[]] $NetLogPath,
 
   [string] $BrowserPath,
 
@@ -16,6 +17,8 @@ param(
   [int] $DebugPort = 9222,
 
   [string] $WorkDir = '',
+
+  [string] $ResultStamp = '',
 
   [switch] $SkipPacketCapture
 )
@@ -1404,7 +1407,245 @@ function New-HtmlReport {
   Write-Process "HTML 报告已写入：$OutPath"
 }
 
+function Get-SafeFolderName {
+  param([string] $Name)
+
+  $safe = $Name -replace '[^A-Za-z0-9]+', '_'
+  return $safe.Trim('_')
+}
+
+function New-MultiSiteHtmlReport {
+  param(
+    [string] $OutPath,
+    [string] $RootDir,
+    [string] $Stamp,
+    [object[]] $Results
+  )
+
+  Write-Process "生成多站点汇总 HTML：$OutPath"
+  $sb = New-Object System.Text.StringBuilder
+
+  [void]$sb.AppendLine('<!DOCTYPE html>')
+  [void]$sb.AppendLine('<html lang="zh-CN">')
+  [void]$sb.AppendLine('<head>')
+  [void]$sb.AppendLine('<meta charset="utf-8">')
+  [void]$sb.AppendLine('<title>SiteDiag 多站点报告</title>')
+  [void]$sb.AppendLine('<style>')
+  [void]$sb.AppendLine('body{font-family:Segoe UI,Microsoft YaHei,Arial,sans-serif;margin:24px;color:#222;background:#f7f8fa}')
+  [void]$sb.AppendLine('h1{font-size:24px}')
+  [void]$sb.AppendLine('h2{font-size:18px;margin-top:28px;border-left:4px solid #1677ff;padding-left:8px}')
+  [void]$sb.AppendLine('table{border-collapse:collapse;width:100%;background:#fff;font-size:13px}')
+  [void]$sb.AppendLine('th,td{border:1px solid #e5e6eb;padding:6px 10px;text-align:left;vertical-align:top}')
+  [void]$sb.AppendLine('th{background:#fafafa}')
+  [void]$sb.AppendLine('.OK{color:#067d17}.Info{color:#1677ff}.Warn{color:#ad6800}.Error{color:#a8071a;font-weight:bold}')
+  [void]$sb.AppendLine('.mono{font-family:Consolas,monospace;word-break:break-all;font-size:12px}')
+  [void]$sb.AppendLine('</style>')
+  [void]$sb.AppendLine('</head>')
+  [void]$sb.AppendLine('<body>')
+
+  [void]$sb.AppendLine('<h1>SiteDiag 多站点诊断汇总报告</h1>')
+  [void]$sb.AppendLine(('<p>运行时间：{0}；站点数：{1}；根目录：<span class="mono">{2}</span></p>' -f (Get-Date), $Results.Count, (Get-HtmlEncoded $RootDir)))
+
+  [void]$sb.AppendLine('<h2>站点汇总</h2>')
+  [void]$sb.AppendLine('<table>')
+  [void]$sb.AppendLine('<thead><tr><th>#</th><th>URL</th><th>主机</th><th>结论</th><th>单站报告</th></tr></thead>')
+  [void]$sb.AppendLine('<tbody>')
+
+  for ($i = 0; $i -lt $Results.Count; $i++) {
+    $r = $Results[$i]
+    $rel = ''
+    if ($r.HtmlReport) {
+      $rel = [string]$r.HtmlReport
+      if ($rel.StartsWith($RootDir)) {
+        $rel = $rel.Substring($RootDir.Length).TrimStart('\', '/')
+      }
+      $rel = $rel.Replace('\', '/')
+    }
+
+    $class = if ($r.Accessible) { 'OK' } else { 'Error' }
+
+    [void]$sb.AppendLine(('<tr><td>{0}</td><td class="mono">{1}</td><td>{2}</td><td class="{3}">{4}</td><td><a href="{5}">打开</a></td></tr>' -f `
+      ($i + 1),
+      (Get-HtmlEncoded $r.Url),
+      (Get-HtmlEncoded $r.Host),
+      $class,
+      (Get-HtmlEncoded $r.Conclusion),
+      (Get-HtmlEncoded $rel)))
+  }
+
+  [void]$sb.AppendLine('</tbody>')
+  [void]$sb.AppendLine('</table>')
+
+  [void]$sb.AppendLine('<h2>全部发现</h2>')
+  [void]$sb.AppendLine('<table>')
+  [void]$sb.AppendLine('<thead><tr><th>站点</th><th>时间</th><th>来源</th><th>级别</th><th>说明</th></tr></thead>')
+  [void]$sb.AppendLine('<tbody>')
+
+  foreach ($r in $Results) {
+    foreach ($f in @($r.Findings)) {
+      [void]$sb.AppendLine(('<tr><td class="mono">{0}</td><td>{1}</td><td>{2}</td><td class="{3}">{3}</td><td>{4}</td></tr>' -f `
+        (Get-HtmlEncoded $r.Url),
+        (Get-HtmlEncoded $f.Time),
+        (Get-HtmlEncoded $f.Source),
+        (Get-HtmlEncoded $f.Level),
+        (Get-HtmlEncoded $f.Message)))
+    }
+  }
+
+  [void]$sb.AppendLine('</tbody>')
+  [void]$sb.AppendLine('</table>')
+  [void]$sb.AppendLine('<p style="color:#888;font-size:12px">由 PowerShell SiteDiag 生成。</p>')
+  [void]$sb.AppendLine('</body>')
+  [void]$sb.AppendLine('</html>')
+
+  $sb.ToString() | Set-Content -Path $OutPath -Encoding UTF8
+  Write-Process "多站点汇总 HTML 已写入：$OutPath"
+}
+
+function Invoke-MultiSiteDiagnosis {
+  $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+  $runStamp = if ($ResultStamp) { $ResultStamp } else { Get-Date -Format 'yyyyMMdd_HHmmss' }
+  $rootDir = if ($WorkDir) { $WorkDir } else { Join-Path $scriptDir ("SiteDiagMulti_" + $runStamp) }
+
+  if (-not (Test-Path $rootDir)) {
+    New-Item -ItemType Directory -Path $rootDir -Force | Out-Null
+  }
+  $rootDir = (Resolve-Path $rootDir).Path
+
+  Write-Process "多站点检测开始，站点数：$($Url.Count)"
+  Write-Process "汇总根目录：$rootDir"
+
+  $results = @()
+
+  for ($i = 0; $i -lt $Url.Count; $i++) {
+    $u = [string]$Url[$i]
+
+    $siteUri = $null
+    try {
+      $probe = $u
+      if ($probe -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $probe = 'https://' + $probe }
+      $siteUri = [Uri]$probe
+    }
+    catch {}
+
+    $hostPart = if ($siteUri) { $siteUri.Host } else { ('site' + ($i + 1)) }
+    $siteFolder = Get-SafeFolderName $hostPart
+    if (-not $siteFolder) { $siteFolder = ('site' + ($i + 1)) }
+    $siteDir = Join-Path $rootDir ("Site_{0:d2}_{1}" -f ($i + 1), $siteFolder)
+
+    if (-not (Test-Path $siteDir)) {
+      New-Item -ItemType Directory -Path $siteDir -Force | Out-Null
+    }
+
+    Write-Process ("[{0}/{1}] 开始检测：{2}" -f ($i + 1), $Url.Count, $u)
+
+    $childArgs = @(
+      '-NoProfile'
+      '-ExecutionPolicy'
+      'Bypass'
+      '-File'
+      $PSCommandPath
+      '-Url'
+      $u
+      '-WorkDir'
+      $siteDir
+      '-CaptureSeconds'
+      [string]$CaptureSeconds
+      '-DebugPort'
+      [string]($DebugPort + $i)
+      '-ResultStamp'
+      $runStamp
+    )
+
+    if ($HarPath -and $i -lt $HarPath.Count) {
+      $childArgs += @('-HarPath', [string]$HarPath[$i])
+    }
+    if ($NetLogPath -and $i -lt $NetLogPath.Count) {
+      $childArgs += @('-NetLogPath', [string]$NetLogPath[$i])
+    }
+    if ($BrowserPath) {
+      $childArgs += @('-BrowserPath', $BrowserPath)
+    }
+    if ($SkipPacketCapture) {
+      $childArgs += '-SkipPacketCapture'
+    }
+
+    & powershell @childArgs
+
+    Write-Process ("[{0}/{1}] 检测结束：{2}" -f ($i + 1), $Url.Count, $u)
+
+    $summaryFile = @(Get-ChildItem -Path $siteDir -Filter 'summary_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+    if ($summaryFile.Count -gt 0) {
+      try {
+        $results += Get-Content $summaryFile[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+      }
+      catch {
+        Write-Process "解析单站汇总失败：$($summaryFile[0].FullName)"
+      }
+    }
+  }
+
+  $multiHtml = Join-Path $rootDir ("report_{0}_all.html" -f $runStamp)
+  $multiTxt = Join-Path $rootDir ("report_{0}_all.txt" -f $runStamp)
+
+  New-MultiSiteHtmlReport -OutPath $multiHtml -RootDir $rootDir -Stamp $runStamp -Results $results
+
+  $txtLines = @("多站点诊断汇总：$runStamp", "根目录：$rootDir", "")
+  foreach ($r in $results) {
+    $txtLines += ("[{0}] {1} -> {2}" -f ($r.Accessible), $r.Url, $r.Conclusion)
+    foreach ($f in @($r.Findings)) {
+      $txtLines += ("  [{0}] [{1}] {2}" -f $f.Source, $f.Level, $f.Message)
+    }
+  }
+  $txtLines | Set-Content -Path $multiTxt -Encoding UTF8
+
+  Write-Process "多站点检测结束"
+  Write-Host ""
+  Write-Host "多站点 HTML 报告：$multiHtml" -ForegroundColor Cyan
+  Write-Host "多站点 TXT 报告 ：$multiTxt" -ForegroundColor Cyan
+}
+
 # ---------------- 主流程 ----------------
+
+$expandedUrls = New-Object System.Collections.Generic.List[string]
+foreach ($u in $Url) {
+  foreach ($part in ([string]$u -split ',')) {
+    $t = $part.Trim()
+    if ($t) { [void]$expandedUrls.Add($t) }
+  }
+}
+$Url = @($expandedUrls)
+
+if ($HarPath) {
+  $expandedHar = New-Object System.Collections.Generic.List[string]
+  foreach ($p in $HarPath) {
+    foreach ($part in ([string]$p -split ',')) {
+      $t = $part.Trim()
+      if ($t) { [void]$expandedHar.Add($t) }
+    }
+  }
+  $HarPath = @($expandedHar)
+}
+
+if ($NetLogPath) {
+  $expandedNet = New-Object System.Collections.Generic.List[string]
+  foreach ($p in $NetLogPath) {
+    foreach ($part in ([string]$p -split ',')) {
+      $t = $part.Trim()
+      if ($t) { [void]$expandedNet.Add($t) }
+    }
+  }
+  $NetLogPath = @($expandedNet)
+}
+
+if ($Url.Count -gt 1) {
+  Invoke-MultiSiteDiagnosis
+  exit
+}
+
+$Url = [string]$Url
+if ($HarPath) { $HarPath = [string]$HarPath[0] }
+if ($NetLogPath) { $NetLogPath = [string]$NetLogPath[0] }
 
 try {
   $TargetUrl = Normalize-Url $Url
@@ -1417,7 +1658,7 @@ catch {
 }
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
-$resultStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$resultStamp = if ($ResultStamp) { $ResultStamp } else { Get-Date -Format 'yyyyMMdd_HHmmss' }
 
 if (-not $WorkDir) {
   $WorkDir = Join-Path $scriptDir ("SiteDiag_" + $resultStamp)
@@ -1580,6 +1821,29 @@ New-HtmlReport `
   -NetLogEvents @($script:netLogEventsForReport) `
   -ConclusionText $conclusionText `
   -Accessible $accessible
+
+$summaryObj = [ordered]@{
+  Url        = $TargetUrl
+  Host       = $TargetHost
+  Accessible = [bool]$accessible
+  Conclusion = $conclusionText
+  HarPath    = $harAnalyze
+  NetLogPath = $netAnalyze
+  HtmlReport = $htmlReportPath
+  TxtReport  = $reportPath
+  Findings   = @($script:findings | ForEach-Object {
+    [ordered]@{
+      Time    = $_.Time.ToString('yyyy-MM-dd HH:mm:ss')
+      Source  = $_.Source
+      Level   = $_.Level
+      Message = $_.Message
+    }
+  })
+}
+
+$summaryPath = Join-Path $WorkDir ("summary_$resultStamp.json")
+$summaryObj | ConvertTo-Json -Depth 12 | Set-Content -Path $summaryPath -Encoding UTF8
+Write-Process "单站汇总 JSON 已写入：$summaryPath"
 
 Write-Process "诊断结束"
 Write-Host ""
