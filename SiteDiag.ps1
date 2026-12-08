@@ -15,7 +15,7 @@ param(
 
   [int] $DebugPort = 9222,
 
-  [string] $WorkDir = (Join-Path $env:TEMP ("SiteDiag_" + (Get-Date -Format yyyyMMdd_HHmmss))),
+  [string] $WorkDir = '',
 
   [switch] $SkipPacketCapture
 )
@@ -1416,6 +1416,13 @@ catch {
   exit 1
 }
 
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$resultStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+
+if (-not $WorkDir) {
+  $WorkDir = Join-Path $scriptDir ("SiteDiag_" + $resultStamp)
+}
+
 if (-not (Test-Path $WorkDir)) {
   New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 }
@@ -1424,20 +1431,22 @@ $WorkDir = (Resolve-Path $WorkDir).Path
 if ($HarPath -and -not (Test-Path $HarPath)) { throw "HAR 文件不存在：$HarPath" }
 if ($NetLogPath -and -not (Test-Path $NetLogPath)) { throw "Browser netlog 文件不存在：$NetLogPath" }
 
-$harAnalyze = if ($HarPath) { (Resolve-Path $HarPath).Path } else { Join-Path $WorkDir 'har.json' }
-$harGenerate = if ($HarPath) { Join-Path $WorkDir 'har.generated.json' } else { $harAnalyze }
+$harAnalyze = if ($HarPath) { (Resolve-Path $HarPath).Path } else { Join-Path $WorkDir ("har_$resultStamp.json") }
+$harGenerate = if ($HarPath) { Join-Path $WorkDir ("har.generated_$resultStamp.json") } else { $harAnalyze }
 
-$netAnalyze = if ($NetLogPath) { (Resolve-Path $NetLogPath).Path } else { Join-Path $WorkDir 'netlog.json' }
-$netGenerate = if ($NetLogPath) { Join-Path $WorkDir 'netlog.generated.json' } else { $netAnalyze }
+$netAnalyze = if ($NetLogPath) { (Resolve-Path $NetLogPath).Path } else { Join-Path $WorkDir ("netlog_$resultStamp.json") }
+$netGenerate = if ($NetLogPath) { Join-Path $WorkDir ("netlog.generated_$resultStamp.json") } else { $netAnalyze }
 
-$etlPath = Join-Path $WorkDir 'pktmon.etl'
-$txtPath = Join-Path $WorkDir 'pktmon.txt'
-$reportPath = Join-Path $WorkDir 'report.txt'
-$htmlReportPath = Join-Path $WorkDir 'report.html'
+$etlPath = Join-Path $WorkDir ("pktmon_$resultStamp.etl")
+$txtPath = Join-Path $WorkDir ("pktmon_$resultStamp.txt")
+$reportPath = Join-Path $WorkDir ("report_$resultStamp.txt")
+$htmlReportPath = Join-Path $WorkDir ("report_$resultStamp.html")
 
 Write-Process "诊断开始"
+Write-Process "脚本目录：$scriptDir"
 Write-Process "URL 规范化完成：$TargetUrl"
-Write-Process "工作目录就绪：$WorkDir"
+Write-Process "结果目录就绪：$WorkDir"
+Write-Process "结果文件时间戳：$resultStamp"
 
 Write-Host "目标 URL : $TargetUrl" -ForegroundColor Cyan
 Write-Host "目标主机 : $TargetHost" -ForegroundColor Cyan
