@@ -1,0 +1,2368 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Single-file PowerShell script for web access diagnostics through iboss/proxy environments.
+
+.DESCRIPTION
+    This script is portable. Copy only this .ps1 file to another Windows machine and run it
+    from Windows PowerShell 5.1 or later. It does not require SiteDiag.ps1 or any other
+    PowerShell script.
+
+    Default output rule:
+      All generated files are written to a timestamped directory under the folder that
+      contains this script:
+        <script folder>\yyyyMMdd_HHmmss_fff\
+
+    The script prints runtime logs to the console and writes the same log to:
+        <run directory>\run.log
+
+    Run as Administrator when Wireshark/tshark packet capture is required.
+    If packet capture is not needed, use -SkipPacketCapture.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/"
+
+    Basic check for one URL.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/,https://portal.example.com/,http://app.example.com:8080/login"
+
+    Check multiple URLs. Comma-separated values are supported from cmd.exe and PowerShell.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/" -PacUrl "https://pac.example.com/proxy.pac" -LocalPacPath "C:\PAC\iboss.pac"
+
+    Check target URL and validate both online and offline PAC files.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/" -TsharkPath "C:\Program Files\Wireshark\tshark.exe"
+
+    Use a specific Wireshark/tshark executable.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/" -BrowserPath "C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+    Use a specific Chrome/Edge browser executable for HAR and Browser Network log capture.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/" -ProxyServer "http://proxy.example.com:8080"
+
+    Force browser and HTTP fetch to use the specified proxy.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Invoke-WebAccessDiagnostics.ps1" -Url "https://www.example.com/" -SkipPacketCapture -SkipBrowserArtifacts
+
+    Run without Wireshark packet capture and without browser HAR/Network log generation.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Help .\Invoke-WebAccessDiagnostics.ps1 -Full"
+
+    Show full help.
+
+.NOTES
+    Windows PowerShell 5.1 is recommended.
+    Run as Administrator for packet capture.
+    If tshark.exe is not in PATH, use -TsharkPath.
+    If browser auto-detection fails, use -BrowserPath.
+    No profile directory is created by this script.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [Alias('Urls')]
+    [string[]] $Url,
+
+    [string[]] $PacUrl = @(),
+    [string[]] $LocalPacPath = @(),
+    [string] $TsharkPath = '',
+    [string] $BrowserPath = '',
+    [string] $ProxyServer = '',
+
+    [ValidateRange(5, 600)]
+    [int] $CaptureSeconds = 60,
+
+    [int] $DebugPortBase = 9222,
+
+    [ValidateRange(30, 600)]
+    [int] $SslLabsTimeoutSec = 180,
+
+    [switch] $SkipPacketCapture,
+    [switch] $SkipBrowserArtifacts,
+    [switch] $SkipSslLabs,
+    [switch] $SkipExternalDns,
+    [switch] $SkipNslookupIoCheck,
+    [switch] $SkipCertificateCheck
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$script:Findings = New-Object System.Collections.ArrayList
+$script:RunId = ''
+$script:RunDir = ''
+$script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$script:epoch = [datetime]::SpecifyKind([datetime]'1970-01-01T00:00:00', [DateTimeKind]::Utc)
+
+function Write-RunLog {
+    param(
+        [ValidateSet('Info', 'OK', 'Warn', 'Error', 'Debug')]
+        [string] $Level = 'Info',
+
+        [Parameter(Mandatory = $true)]
+        [string] $Message
+    )
+
+    $line = '[{0}] [{1,-5}] {2}' -f (Get-Date).ToString('HH:mm:ss.fff'), $Level, $Message
+    $color = 'Gray'
+    if ($Level -eq 'OK') { $color = 'Green' }
+    elseif ($Level -eq 'Warn') { $color = 'Yellow' }
+    elseif ($Level -eq 'Error') { $color = 'Red' }
+    elseif ($Level -eq 'Info') { $color = 'Cyan' }
+
+    Write-Host $line -ForegroundColor $color
+    if ($script:RunDir) {
+        try {
+            Add-Content -LiteralPath (Join-Path $script:RunDir 'run.log') -Value $line -Encoding UTF8
+        } catch {
+        }
+    }
+}
+
+function Add-Finding {
+    param(
+        [ValidateSet('Port', 'BlockPage', 'HAR', 'NetLog', 'DNS', 'PAC', 'Certificate', 'SSL Labs', 'Packet', 'Summary', 'Output')]
+        [string] $Source,
+
+        [ValidateSet('OK', 'Info', 'Warn', 'Error')]
+        [string] $Level,
+
+        [string] $Message,
+
+        [string] $Reason = '',
+        [string] $Url = '',
+        [string] $StatusCode = '',
+        [string] $RemoteAddress = ''
+    )
+
+    $effectiveReason = $Reason
+    if ([string]::IsNullOrWhiteSpace($effectiveReason) -and $Level -in @('Warn', 'Error')) {
+        $effectiveReason = $Message
+    }
+
+    [void]$script:Findings.Add([pscustomobject][ordered]@{
+        Time          = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+        Source        = $Source
+        Level         = $Level
+        Message       = $Message
+        Reason        = $effectiveReason
+        Url           = $Url
+        StatusCode    = $StatusCode
+        RemoteAddress = $RemoteAddress
+    })
+
+    $detail = ''
+    if ($Url) { $detail += ' Url=' + $Url }
+    if ($StatusCode) { $detail += ' Status=' + $StatusCode }
+    if ($RemoteAddress) { $detail += ' Remote=' + $RemoteAddress }
+    if ($effectiveReason -and $effectiveReason -ne $Message) {
+        $detail += ' Reason=' + $effectiveReason
+    }
+
+    Write-RunLog -Level $Level -Message ('[{0}] {1}{2}' -f $Source, $Message, $detail)
+}
+
+function Save-Json {
+    param(
+        [Parameter(Mandatory = $true)][object] $Object,
+        [Parameter(Mandatory = $true)][string] $Path
+    )
+
+    $Object | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $Path -Encoding UTF8
+    return $Path
+}
+
+function Save-Csv {
+    param(
+        [AllowNull()][object[]] $Object,
+        [Parameter(Mandatory = $true)][string] $Path
+    )
+
+    if ($null -eq $Object -or $Object.Count -eq 0) {
+        '' | Set-Content -LiteralPath $Path -Encoding UTF8
+    } else {
+        $Object | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+    }
+    return $Path
+}
+
+function New-RunDirectory {
+    param([Parameter(Mandatory = $true)][string] $BaseDir)
+
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $candidate = Join-Path $BaseDir $stamp
+    $suffix = 1
+    while (Test-Path -LiteralPath $candidate -PathType Container) {
+        $candidate = Join-Path $BaseDir ('{0}_{1:d3}' -f $stamp, $suffix)
+        $suffix++
+    }
+
+    New-Item -ItemType Directory -Path $candidate -Force | Out-Null
+    return (Resolve-Path -LiteralPath $candidate).Path
+}
+
+function Expand-CommaList {
+    param([AllowNull()][string[]] $Values)
+
+    $items = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Values) { return @() }
+
+    foreach ($value in $Values) {
+        if ([string]::IsNullOrWhiteSpace($value)) { continue }
+        foreach ($part in ([string]$value -split ',')) {
+            $item = $part.Trim()
+            if ($item) { [void]$items.Add($item) }
+        }
+    }
+
+    return @($items)
+}
+
+function Normalize-Url {
+    param([string] $Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw 'URL is empty.' }
+    $candidate = [string]$Value
+    if ($candidate -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+        $candidate = 'https://' + $candidate
+    }
+
+    $uri = [Uri]$candidate
+    if ($uri.Scheme -notin @('http', 'https')) {
+        throw "Only http/https URL is supported: $Value"
+    }
+
+    return $uri.AbsoluteUri
+}
+
+function Get-SafeFileName {
+    param([string] $Value)
+
+    $safe = [string]$Value
+    $safe = $safe -replace '^[a-zA-Z]+://', ''
+    $safe = $safe -replace '[^A-Za-z0-9._-]+', '_'
+    $safe = $safe.Trim('_')
+    if (-not $safe) { $safe = 'site' }
+    return $safe
+}
+
+function Test-IsPrivateDomain {
+    param([string] $HostName)
+
+    if ([string]::IsNullOrWhiteSpace($HostName)) { return $false }
+    $h = $HostName.ToLowerInvariant()
+
+    if ($h -eq 'localhost' -or $h.EndsWith('.local') -or $h.EndsWith('.internal') -or $h.EndsWith('.lan')) {
+        return $true
+    }
+
+    if ($h -match '^(\d{1,3}\.){3}\d{1,3}$') {
+        $p = @($h.Split('.') | ForEach-Object { [int]$_ })
+        return (
+            $p[0] -eq 10 -or
+            $p[0] -eq 127 -or
+            ($p[0] -eq 192 -and $p[1] -eq 168) -or
+            ($p[0] -eq 172 -and $p[1] -ge 16 -and $p[1] -le 31)
+        )
+    }
+
+    return $false
+}
+
+function Get-ErrorCause {
+    param([string] $ErrorText)
+
+    if (-not $ErrorText) { return 'Unknown error' }
+    $s = [string]$ErrorText
+
+    switch -Regex ($s) {
+        'ERR_NAME_NOT_RESOLVED|NAME_NOT_RESOLVED|could not resolve|DNS' { return 'DNS resolution failed' }
+        'ERR_CONNECTION_REFUSED|CONNECTION_REFUSED|refused' { return 'Connection refused; port may not be listening or firewall rejected' }
+        'ERR_CONNECTION_TIMED_OUT|CONNECTION_TIMED_OUT|TIMED_OUT|timed out|timeout' { return 'Connection or response timeout' }
+        'ERR_ADDRESS_UNREACHABLE|ADDRESS_UNREACHABLE|unreachable|No route' { return 'Address unreachable or no route' }
+        'ERR_CONNECTION_RESET|CONNECTION_RESET|reset' { return 'Connection reset' }
+        'ERR_CERT|SSL|TLS|certificate' { return 'TLS/certificate problem' }
+        'ERR_PROXY|PROXY|tunnel' { return 'Proxy configuration or proxy connection problem' }
+        'ERR_BLOCKED_BY_CLIENT|blocked' { return 'Blocked by browser extension or policy' }
+        'ERR_ABORTED|aborted' { return 'Request aborted' }
+        default { return "Other error: $s" }
+    }
+}
+
+function Get-LocalDnsServers {
+    $servers = @()
+    try {
+        $items = @(Get-DnsClientServerAddress -ErrorAction Stop | Where-Object {
+            $_.ServerAddresses -and $_.ServerAddresses.Count -gt 0
+        })
+        foreach ($item in $items) {
+            foreach ($address in $item.ServerAddresses) {
+                $server = [string]$address
+                if (-not $server -or $server -eq '::' -or $server -match '^fe80:' -or $server -match '^fec0:') { continue }
+                $servers += [pscustomobject]@{
+                    Server    = $server
+                    Interface = [string]$item.InterfaceAlias
+                }
+            }
+        }
+    } catch {
+        $items = @(Get-WmiObject Win32_NetworkAdapterConfiguration -ErrorAction SilentlyContinue | Where-Object {
+            $_.DNSServerSearchOrder -and $_.DNSServerSearchOrder.Count -gt 0
+        })
+        foreach ($item in $items) {
+            foreach ($address in $item.DNSServerSearchOrder) {
+                $servers += [pscustomobject]@{
+                    Server    = [string]$address
+                    Interface = [string]$item.Description
+                }
+            }
+        }
+    }
+
+    return @($servers | Group-Object Server | ForEach-Object {
+        [pscustomobject]@{
+            Server    = $_.Name
+            Interface = (($_.Group.Interface | Where-Object { $_ } | Select-Object -Unique) -join ', ')
+        }
+    })
+}
+
+function Resolve-DomainViaServer {
+    param(
+        [Parameter(Mandatory = $true)][string] $Domain,
+        [Parameter(Mandatory = $true)][string] $Server
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ips = New-Object System.Collections.Generic.List[string]
+    $aliases = New-Object System.Collections.Generic.List[string]
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    foreach ($type in @('A', 'AAAA')) {
+        try {
+            $answers = @(Resolve-DnsName -Name $Domain -Server $Server -Type $type -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop)
+            foreach ($answer in $answers) {
+                if ($answer.Type -eq 'A' -and $answer.IPAddress) {
+                    [void]$ips.Add([string]$answer.IPAddress)
+                } elseif ($answer.Type -eq 'AAAA' -and $answer.IPAddress) {
+                    [void]$ips.Add([string]$answer.IPAddress)
+                } elseif ($answer.Type -eq 'CNAME' -and $answer.NameHost) {
+                    [void]$aliases.Add([string]$answer.NameHost)
+                }
+            }
+        } catch {
+            [void]$errors.Add(('{0}: {1}' -f $type, $_.Exception.Message))
+        }
+        if ($ips.Count -gt 0) { break }
+    }
+
+    $sw.Stop()
+    $uniqueIps = @($ips | Select-Object -Unique)
+
+    return [pscustomobject]@{
+        Domain      = $Domain
+        Server      = $Server
+        Success     = ($uniqueIps.Count -gt 0)
+        IPAddresses = $uniqueIps
+        Aliases     = @($aliases | Select-Object -Unique)
+        Errors      = @($errors | Select-Object -Unique)
+        ElapsedMs   = $sw.ElapsedMilliseconds
+    }
+}
+
+function Query-DnsJson {
+    param(
+        [Parameter(Mandatory = $true)][string] $Provider,
+        [Parameter(Mandatory = $true)][string] $Endpoint,
+        [Parameter(Mandatory = $true)][string] $Domain
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered]@{
+        Provider    = $Provider
+        Endpoint    = $Endpoint
+        Domain      = $Domain
+        Success     = $false
+        Status      = ''
+        ARecords    = @()
+        AAAARecords = @()
+        CNAMEs      = @()
+        Error       = ''
+        ElapsedMs   = 0
+    }
+
+    try {
+        $headers = @{ Accept = 'application/dns-json' }
+        $uri = '{0}?name={1}&type=A' -f $Endpoint, [Uri]::EscapeDataString($Domain)
+        $json = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 15 -ErrorAction Stop
+        $result.Status = [string]$json.Status
+
+        foreach ($a in @($json.Answer)) {
+            switch ([int]$a.type) {
+                1  { $result.ARecords += [string]$a.data }
+                28 { $result.AAAARecords += [string]$a.data }
+                5  { $result.CNAMEs += [string]$a.data }
+                default {}
+            }
+        }
+
+        if ($result.ARecords.Count -eq 0 -and $result.AAAARecords.Count -eq 0) {
+            $uri6 = '{0}?name={1}&type=AAAA' -f $Endpoint, [Uri]::EscapeDataString($Domain)
+            $json6 = Invoke-RestMethod -Uri $uri6 -Headers $headers -TimeoutSec 15 -ErrorAction Stop
+            foreach ($a in @($json6.Answer)) {
+                switch ([int]$a.type) {
+                    1  { $result.ARecords += [string]$a.data }
+                    28 { $result.AAAARecords += [string]$a.data }
+                    5  { $result.CNAMEs += [string]$a.data }
+                    default {}
+                }
+            }
+        }
+
+        $result.Success = (($result.ARecords.Count + $result.AAAARecords.Count) -gt 0)
+    } catch {
+        $result.Error = $_.Exception.Message
+    }
+
+    $sw.Stop()
+    $result.ElapsedMs = $sw.ElapsedMilliseconds
+    $result.ARecords = @($result.ARecords | Select-Object -Unique)
+    $result.AAAARecords = @($result.AAAARecords | Select-Object -Unique)
+    $result.CNAMEs = @($result.CNAMEs | Select-Object -Unique)
+    return [pscustomobject]$result
+}
+
+function Test-NslookupIoSite {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered]@{
+        Site        = 'https://www.nslookup.io/'
+        Reachable   = $false
+        HttpStatus  = ''
+        Error       = ''
+        ElapsedMs   = 0
+    }
+
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri $result.Site -TimeoutSec 15 -ErrorAction Stop
+        $result.Reachable = $true
+        $result.HttpStatus = [int]$response.StatusCode
+    } catch {
+        $result.Error = $_.Exception.Message
+        if ($_.Exception.Response) {
+            try { $result.HttpStatus = [int]$_.Exception.Response.StatusCode } catch {}
+        }
+    }
+
+    $sw.Stop()
+    $result.ElapsedMs = $sw.ElapsedMilliseconds
+    return [pscustomobject]$result
+}
+
+function Get-PacContent {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('online', 'offline')][string] $SourceType,
+        [Parameter(Mandatory = $true)][string] $Source
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered]@{
+        SourceType = $SourceType
+        Source     = $Source
+        Content    = ''
+        HttpStatus = ''
+        Length     = 0
+        Sha256     = ''
+        Error      = ''
+        ElapsedMs  = 0
+    }
+
+    try {
+        if ($SourceType -eq 'online') {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri $Source -TimeoutSec 20 -ErrorAction Stop
+            $result.HttpStatus = [int]$response.StatusCode
+            $bytes = if ($response.Content -is [byte[]]) { $response.Content } else { [Text.Encoding]::UTF8.GetBytes([string]$response.Content) }
+            $result.Content = [Text.Encoding]::UTF8.GetString($bytes)
+        } else {
+            $bytes = [IO.File]::ReadAllBytes($Source)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                $enc = New-Object Text.UTF8Encoding -ArgumentList $false
+                $result.Content = $enc.GetString($bytes, 3, $bytes.Length - 3)
+            } else {
+                $result.Content = [Text.Encoding]::UTF8.GetString($bytes)
+            }
+        }
+
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $result.Sha256 = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($result.Content)))).Replace('-', '')
+        } finally {
+            $sha.Dispose()
+        }
+
+        $result.Length = $result.Content.Length
+    } catch {
+        $result.Error = $_.Exception.Message
+        if ($_.Exception.Response) {
+            try { $result.HttpStatus = [int]$_.Exception.Response.StatusCode } catch {}
+        }
+    }
+
+    $sw.Stop()
+    $result.ElapsedMs = $sw.ElapsedMilliseconds
+    return [pscustomobject]$result
+}
+
+function Test-PacSyntax {
+    param([Parameter(Mandatory = $true)][string] $Source)
+
+    $errors = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $pacGlobals = @'
+var isPlainHostName, dnsDomainIs, localHostOrDomainIs, isResolvable, isInNet;
+var dnsResolve, myIpAddress, dnsDomainLevels, shExpMatch;
+var weekdayRange, dateRange, timeRange, alert;
+'@
+
+    try {
+        Add-Type -AssemblyName Microsoft.JScript -ErrorAction Stop
+        $provider = New-Object Microsoft.JScript.JScriptCodeProvider
+        $parameters = New-Object System.CodeDom.Compiler.CompilerParameters
+        $parameters.GenerateExecutable = $true
+        $parameters.GenerateInMemory = $true
+        $parameters.TreatWarningsAsErrors = $false
+        $parameters.WarningLevel = 0
+
+        $compileSource = $Source + [Environment]::NewLine + $pacGlobals
+        $compileResult = $provider.CompileAssemblyFromSource($parameters, $compileSource)
+        foreach ($compileError in $compileResult.Errors) {
+            if ($compileError.IsWarning) { continue }
+            [void]$errors.Add(('line {0} col {1}: {2}' -f $compileError.Line, $compileError.Column, $compileError.Text))
+        }
+    } catch {
+        [void]$errors.Add(('JScript compile unavailable: {0}' -f $_.Exception.Message))
+    }
+
+    $hasEntry = [regex]::IsMatch($Source, '(?m)\bfunction\s+FindProxyForURL\s*\(') -or
+                [regex]::IsMatch($Source, '(?m)\bfunction\s+FindProxyForURLEx\s*\(')
+
+    if (-not $hasEntry) {
+        [void]$errors.Add('FindProxyForURL/FindProxyForURLEx entry function not found.')
+    }
+
+    if ($Source -match '=>|\b(?:let|const)\s+\w+') {
+        [void]$warnings.Add('ES6 syntax detected; some PAC engines may not support it.')
+    }
+
+    if ($Source -match '\b(window|document|localStorage)\b') {
+        [void]$warnings.Add('Browser-only object detected; PAC runtime may not support it.')
+    }
+
+    $returnMatches = @([regex]::Matches($Source, 'return\s+"([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
+    $invalidReturns = @($returnMatches | Where-Object {
+        $_ -and $_ -notmatch '^(DIRECT|FAIL|PROXY\s+[^\s:]+:\d+|SOCKS5?\s+[^\s:]+:\d+|HTTP\s+[^\s:]+:\d+|HTTPS\s+[^\s:]+:\d+)(?:\s*;\s*(DIRECT|FAIL|PROXY\s+[^\s:]+:\d+|SOCKS5?\s+[^\s:]+:\d+|HTTP\s+[^\s:]+:\d+|HTTPS\s+[^\s:]+:\d+))*$'
+    })
+
+    if ($invalidReturns.Count -gt 0) {
+        [void]$warnings.Add(('Potential invalid PAC return values: {0}' -f (($invalidReturns | Select-Object -First 5) -join ' | ')))
+    }
+
+    return [pscustomobject]@{
+        SyntaxValid   = ($errors.Count -eq 0)
+        HasEntryPoint = $hasEntry
+        Errors        = @($errors | Select-Object -Unique)
+        Warnings      = @($warnings | Select-Object -Unique)
+        ReturnSamples = @($returnMatches | Select-Object -Unique)
+    }
+}
+
+function Test-IbossBlockPage {
+    param([AllowNull()][string] $Content)
+
+    if ([string]::IsNullOrWhiteSpace($Content)) {
+        return [pscustomobject]@{ Detected = $false }
+    }
+
+    $detected = $Content -match 'Page Blocked' -and $Content -match 'blocked by company policy'
+    $category = ''
+    if ($Content -match 'Category:\s*([^\r\n<]+)') { $category = $Matches[1].Trim() }
+    $groupNum = ''
+    if ($Content -match 'GroupNum:\s*([^\r\n<]+)') { $groupNum = $Matches[1].Trim() }
+    $groupName = ''
+    if ($Content -match 'GroupName:\s*([^\r\n<]+)') { $groupName = $Matches[1].Trim() }
+    $user = ''
+    if ($Content -match '(?m)^User:\s*([^\r\n<]+)') { $user = $Matches[1].Trim() }
+    $clientIp = ''
+    if ($Content -match 'ClientIp:\s*([^\r\n<]+)') { $clientIp = $Matches[1].Trim() }
+    $node = ''
+    if ($Content -match 'Node:\s*([^\r\n<]+)') { $node = $Matches[1].Trim() }
+    $time = ''
+    if ($Content -match 'Time:\s*([^\r\n<]+)') { $time = $Matches[1].Trim() }
+
+    return [pscustomobject]@{
+        Detected  = $detected
+        Category  = $category
+        GroupNum  = $groupNum
+        GroupName = $groupName
+        User      = $user
+        ClientIp  = $clientIp
+        Node      = $node
+        Time      = $time
+    }
+}
+
+function Invoke-HttpFetch {
+    param(
+        [Parameter(Mandatory = $true)][string] $TargetUrl,
+        [string] $ProxyServer = ''
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered]@{
+        Url         = $TargetUrl
+        Success     = $false
+        HttpStatus  = ''
+        FinalUrl    = $TargetUrl
+        ContentType = ''
+        Error       = ''
+        BodySnippet = ''
+        ElapsedMs   = 0
+        Block       = $null
+    }
+
+    try {
+        $params = @{
+            Uri             = $TargetUrl
+            UseBasicParsing = $true
+            TimeoutSec      = 20
+            MaximumRedirection = 5
+            ErrorAction     = 'Stop'
+        }
+        if ($ProxyServer) { $params.Proxy = $ProxyServer }
+
+        $response = Invoke-WebRequest @params
+        $result.Success = $true
+        $result.HttpStatus = [int]$response.StatusCode
+        $result.ContentType = [string]$response.Headers['Content-Type']
+        $result.FinalUrl = $response.BaseResponse.ResponseUri.AbsoluteUri
+        $result.BodySnippet = [string]$response.Content
+    } catch {
+        $result.Error = $_.Exception.Message
+        if ($_.Exception.Response) {
+            try { $result.HttpStatus = [int]$_.Exception.Response.StatusCode } catch {}
+            try {
+                $stream = $_.Exception.Response.GetResponseStream()
+                if ($stream) {
+                    $reader = New-Object IO.StreamReader $stream
+                    $result.BodySnippet = $reader.ReadToEnd()
+                    $reader.Dispose()
+                }
+            } catch {}
+        }
+    }
+
+    if ($result.BodySnippet.Length -gt 4000) {
+        $result.BodySnippet = $result.BodySnippet.Substring(0, 4000)
+    }
+
+    $result.Block = Test-IbossBlockPage -Content $result.BodySnippet
+    $sw.Stop()
+    $result.ElapsedMs = $sw.ElapsedMilliseconds
+    return [pscustomobject]$result
+}
+
+function Test-TlsCertificate {
+    param(
+        [Parameter(Mandatory = $true)][string] $HostName,
+        [int] $Port = 443
+    )
+
+    $result = [ordered]@{
+        Host               = $HostName
+        Port               = $Port
+        TcpConnected       = $false
+        TlsConnected       = $false
+        ValidationErrors   = ''
+        StrictValidationOk = $false
+        Subject            = ''
+        Issuer             = ''
+        NotAfter           = ''
+        DnsNames           = @()
+        Error              = ''
+    }
+
+    $tcp = $null
+    $ssl = $null
+    $script:LastValidationErrors = ''
+
+    try {
+        $tcp = New-Object Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(10000)) {
+            throw "TCP connect timeout to ${HostName}:$Port"
+        }
+        $tcp.EndConnect($iar)
+        $result.TcpConnected = $true
+
+        $callback = [Net.Security.RemoteCertificateValidationCallback]{
+            param($sender, $certificate, $chain, $errors)
+            $script:LastValidationErrors = [string]$errors
+            return $true
+        }
+
+        $ssl = New-Object Net.Security.SslStream($tcp.GetStream(), $false, $callback)
+        $ssl.AuthenticateAsClient($HostName)
+        $result.TlsConnected = $true
+        $result.ValidationErrors = $script:LastValidationErrors
+        $result.StrictValidationOk = [string]::IsNullOrWhiteSpace($result.ValidationErrors) -or $result.ValidationErrors -eq 'None'
+
+        if ($ssl.RemoteCertificate) {
+            $cert2 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+            $result.Subject = $cert2.Subject
+            $result.Issuer = $cert2.Issuer
+            $result.NotAfter = $cert2.NotAfter.ToUniversalTime().ToString('o')
+            foreach ($ext in $cert2.Extensions) {
+                if ($ext.Oid.Value -eq '2.5.29.17') {
+                    $formatted = $ext.Format($true)
+                    foreach ($line in ($formatted -split "`r?`n")) {
+                        if ($line -match 'DNS=([^,]+)') {
+                            $result.DnsNames += $Matches[1].Trim()
+                        }
+                    }
+                }
+            }
+            $result.DnsNames = @($result.DnsNames | Select-Object -Unique)
+        }
+    } catch {
+        $result.Error = $_.Exception.Message
+    } finally {
+        if ($ssl) { $ssl.Dispose() }
+        if ($tcp) { $tcp.Dispose() }
+    }
+
+    return [pscustomobject]$result
+}
+
+function Invoke-SslLabsCheck {
+    param(
+        [Parameter(Mandatory = $true)][string] $HostName,
+        [int] $TimeoutSec = 180
+    )
+
+    $result = [ordered]@{
+        Host             = $HostName
+        WebsiteReachable = $false
+        WebsiteStatus    = ''
+        ApiStatus        = ''
+        Grade            = ''
+        Score            = ''
+        Error            = ''
+        Raw              = $null
+        CheckedAt        = (Get-Date).ToUniversalTime().ToString('o')
+    }
+
+    try {
+        $page = Invoke-WebRequest -UseBasicParsing -Uri 'https://www.ssllabs.com/ssltest/' -TimeoutSec 20 -ErrorAction Stop
+        $result.WebsiteReachable = $true
+        $result.WebsiteStatus = [int]$page.StatusCode
+        Write-RunLog -Level Info -Message ('SSL Labs website reachable for {0}, HTTP {1}' -f $HostName, $result.WebsiteStatus)
+    } catch {
+        $result.Error = 'SSL Labs website check: ' + $_.Exception.Message
+    }
+
+    try {
+        $base = 'https://api.ssllabs.com/api/v3/analyze'
+        $uri = '{0}?host={1}&publish=off&ignoreMismatch=on&startNew=on' -f $base, [Uri]::EscapeDataString($HostName)
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        $data = $null
+
+        while ((Get-Date) -lt $deadline) {
+            $data = Invoke-RestMethod -Uri $uri -TimeoutSec 30 -ErrorAction Stop
+            $result.ApiStatus = [string]$data.status
+            Write-RunLog -Level Debug -Message ('SSL Labs status for {0}: {1}' -f $HostName, $result.ApiStatus)
+
+            if ($result.ApiStatus -eq 'READY') { break }
+            if ($result.ApiStatus -eq 'ERROR') { break }
+            if ($data.status -eq 'IN_PROGRESS' -and $data.progressStatus) {
+                Write-RunLog -Level Info -Message ('SSL Labs progress for {0}: {1}' -f $HostName, $data.progressStatus)
+            }
+            Start-Sleep -Seconds 8
+        }
+
+        $result.Raw = $data
+        if ($data) {
+            if ($data.grade) { $result.Grade = [string]$data.grade }
+            if ($data.endpoints -and $data.endpoints[0].grade) { $result.Grade = [string]$data.endpoints[0].grade }
+            if ($data.endpoints -and $data.endpoints[0].score) { $result.Score = [string]$data.endpoints[0].score }
+            if ($result.ApiStatus -eq 'ERROR' -and -not $result.Error) {
+                $result.Error = 'SSL Labs API returned ERROR; host may not be supported or rate limit reached.'
+            }
+        }
+    } catch {
+        if ($result.Error) { $result.Error += '; ' }
+        $result.Error += 'SSL Labs API: ' + $_.Exception.Message
+    }
+
+    return [pscustomobject]$result
+}
+
+# ---------------- Browser / CDP / HAR helpers (integrated) ----------------
+
+function Find-Browser {
+    param([string] $Custom)
+
+    if ($Custom) {
+        if (Test-Path -LiteralPath $Custom) { return $Custom }
+        Write-RunLog -Level Warn -Message ('Specified browser not found: {0}' -f $Custom)
+    }
+
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
+        "${env:LOCALAPPDATA}\Microsoft\Edge\Application\msedge.exe",
+        "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe"
+    )
+
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+
+    return ''
+}
+
+function Send-Cdp {
+    param(
+        [System.Net.WebSockets.ClientWebSocket] $Ws,
+        [int] $Id,
+        [string] $Method,
+        [object] $Params
+    )
+
+    $json = @{
+        id     = $Id
+        method = $Method
+        params = $Params
+    } | ConvertTo-Json -Depth 30 -Compress
+
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $segment = [ArraySegment[byte]]::new($bytes)
+    $Ws.SendAsync($segment, [Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
+}
+
+function Receive-Cdp {
+    param(
+        [System.Net.WebSockets.ClientWebSocket] $Ws,
+        [double] $TimeoutSeconds
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $buffer = [byte[]]::new(1048576)
+    $sb = New-Object Text.StringBuilder
+
+    while ((Get-Date) -lt $deadline) {
+        $remain = [int](($deadline - (Get-Date)).TotalMilliseconds)
+        if ($remain -le 0) { break }
+        $cts = [Threading.CancellationTokenSource]::new($remain)
+
+        try {
+            $res = $Ws.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult()
+        } catch {
+            break
+        } finally {
+            $cts.Dispose()
+        }
+
+        if ($res.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { break }
+        if ($res.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text) { continue }
+
+        [void]$sb.Append([Text.Encoding]::UTF8.GetString($buffer, 0, $res.Count))
+        if ($res.EndOfMessage) {
+            $text = $sb.ToString()
+            [void]$sb.Clear()
+            if (-not $text) { continue }
+
+            try {
+                $obj = $text | ConvertFrom-Json
+            } catch {
+                continue
+            }
+
+            $obj
+        }
+    }
+}
+
+function ConvertTo-HarHeaders {
+    param($Headers)
+
+    $out = @()
+    if ($null -eq $Headers) { return $out }
+    foreach ($p in $Headers.PSObject.Properties) {
+        $out += [pscustomobject]@{ name = $p.Name; value = [string]$p.Value }
+    }
+    return $out
+}
+
+function Get-HeaderValue {
+    param($Headers, [string] $Name)
+
+    if (-not $Headers) { return '' }
+    foreach ($p in $Headers.PSObject.Properties) {
+        if ($p.Name -ieq $Name) { return [string]$p.Value }
+    }
+    return ''
+}
+
+function Get-DurationMs {
+    param($Start, $End)
+
+    if ($null -eq $Start -or $null -eq $End) { return -1 }
+    $v = ([double]$End - [double]$Start) * 1000
+    if ($v -lt 0) { return -1 }
+    return [math]::Round($v, 3)
+}
+
+function New-HarFromCdpEvents {
+    param(
+        [object[]] $Events,
+        [string] $TargetUrl,
+        [string] $OutPath
+    )
+
+    $requests = @{}
+    $minStartSec = $null
+    $loadTs = $null
+    $domContentTs = $null
+
+    foreach ($m in $Events) {
+        $p = $m.params
+        if (-not $p) { continue }
+
+        if ($m.method -eq 'Page.loadEventFired' -and $p.timestamp) {
+            $loadTs = [double]$p.timestamp
+        }
+
+        if ($m.method -eq 'Page.domContentEventFired' -and $p.timestamp) {
+            $domContentTs = [double]$p.timestamp
+        }
+
+        switch ($m.method) {
+            'Network.requestWillBeSent' {
+                $id = [string]$p.requestId
+                if (-not $requests.ContainsKey($id)) {
+                    $requests[$id] = [pscustomobject]@{
+                        requestId         = $id
+                        type              = [string]$p.type
+                        startTime         = [double]$p.timestamp
+                        request           = $p.request
+                        response          = $null
+                        finishTime        = $null
+                        failTime          = $null
+                        errorText         = ''
+                        blockedReason     = ''
+                        canceled          = $false
+                        encodedDataLength = 0
+                    }
+                }
+            }
+
+            'Network.responseReceived' {
+                $id = [string]$p.requestId
+                if (-not $requests.ContainsKey($id)) {
+                    $requests[$id] = [pscustomobject]@{
+                        requestId         = $id
+                        type              = [string]$p.type
+                        startTime         = [double]$p.timestamp
+                        request           = $null
+                        response          = $p.response
+                        finishTime        = $null
+                        failTime          = $null
+                        errorText         = ''
+                        blockedReason     = ''
+                        canceled          = $false
+                        encodedDataLength = 0
+                    }
+                } else {
+                    $requests[$id].response = $p.response
+                }
+            }
+
+            'Network.loadingFinished' {
+                $id = [string]$p.requestId
+                if ($requests.ContainsKey($id)) {
+                    $requests[$id].finishTime = [double]$p.timestamp
+                    if ($p.encodedDataLength) { $requests[$id].encodedDataLength = [int]$p.encodedDataLength }
+                }
+            }
+
+            'Network.loadingFailed' {
+                $id = [string]$p.requestId
+                if ($requests.ContainsKey($id)) {
+                    $requests[$id].failTime = [double]$p.timestamp
+                    $requests[$id].errorText = [string]$p.errorText
+                    $requests[$id].blockedReason = [string]$p.blockedReason
+                    $requests[$id].canceled = [bool]$p.canceled
+                }
+            }
+        }
+    }
+
+    $entries = @()
+    foreach ($id in $requests.Keys) {
+        $r = $requests[$id]
+        $req = $r.request
+        $resp = $r.response
+        $start = [double]$r.startTime
+        if ($null -eq $minStartSec -or $start -lt $minStartSec) { $minStartSec = $start }
+
+        $end = if ($r.finishTime) { [double]$r.finishTime } elseif ($r.failTime) { [double]$r.failTime } else { $start }
+        $totalMs = [math]::Max(0, [math]::Round(($end - $start) * 1000, 3))
+
+        $requestHeaders = @()
+        $requestUrl = ''
+        $method = 'GET'
+        $postBytes = 0
+        if ($req) {
+            $requestUrl = [string]$req.url
+            $method = if ($req.method) { [string]$req.method } else { 'GET' }
+            $requestHeaders = ConvertTo-HarHeaders $req.headers
+            if ($req.postData) { $postBytes = [Text.Encoding]::UTF8.GetByteCount([string]$req.postData) }
+        }
+
+        $status = 0
+        $statusText = ''
+        $responseHeaders = @()
+        $mimeType = ''
+        $redirectUrl = ''
+        $remoteIp = ''
+        $remotePort = 0
+        $fromDiskCache = $false
+
+        if ($resp) {
+            if ($resp.status) { $status = [int]$resp.status }
+            if ($resp.statusText) { $statusText = [string]$resp.statusText }
+            if ($resp.headers) { $responseHeaders = ConvertTo-HarHeaders $resp.headers }
+            if ($resp.mimeType) { $mimeType = [string]$resp.mimeType }
+            if ($resp.remoteIPAddress) { $remoteIp = [string]$resp.remoteIPAddress }
+            if ($resp.remotePort) { $remotePort = [int]$resp.remotePort }
+            $fromDiskCache = [bool]$resp.fromDiskCache
+            $redirectUrl = Get-HeaderValue $resp.headers 'Location'
+        }
+
+        if (-not $statusText -and $r.errorText) { $statusText = $r.errorText }
+
+        $timings = [ordered]@{
+            blocked = 0
+            dns     = -1
+            connect = -1
+            ssl     = -1
+            send    = -1
+            wait    = -1
+            receive = -1
+        }
+
+        if ($resp -and $resp.timing) {
+            $t = $resp.timing
+            $timings.dns = Get-DurationMs $t.dnsStart $t.dnsEnd
+            $timings.connect = Get-DurationMs $t.connectStart $t.connectEnd
+            $timings.ssl = Get-DurationMs $t.sslStart $t.sslEnd
+            $timings.send = Get-DurationMs $t.sendStart $t.sendEnd
+            $timings.wait = Get-DurationMs $t.sendStart $t.receiveHeadersEnd
+            if ($null -ne $t.requestTime -and $null -ne $t.receiveHeadersEnd) {
+                $headerMs = [math]::Max(0, ([double]$t.receiveHeadersEnd - [double]$t.requestTime) * 1000)
+                $timings.receive = [math]::Max(0, [math]::Round($totalMs - $headerMs, 3))
+            }
+        }
+
+        $entries += [pscustomobject][ordered]@{
+            startedDateTime = $script:epoch.AddSeconds($start).ToString('o')
+            time            = $totalMs
+            request         = [ordered]@{
+                method      = $method
+                url         = $requestUrl
+                httpVersion = 'HTTP/1.1'
+                headers     = $requestHeaders
+                queryString = @()
+                cookies     = @()
+                headersSize = -1
+                bodySize    = $postBytes
+            }
+            response        = [ordered]@{
+                status           = $status
+                statusText       = $statusText
+                httpVersion      = 'HTTP/1.1'
+                headers          = $responseHeaders
+                cookies          = @()
+                content          = [ordered]@{ size = [int]$r.encodedDataLength; mimeType = $mimeType }
+                redirectURL      = $redirectUrl
+                headersSize      = -1
+                bodySize         = [int]$r.encodedDataLength
+                _fromDiskCache   = $fromDiskCache
+                _remoteIPAddress = $remoteIp
+                _remotePort      = $remotePort
+            }
+            cache           = [ordered]@{}
+            timings         = $timings
+            serverIPAddress = $remoteIp
+            connection      = [string]$remotePort
+            pageref         = 'page_1'
+            _resourceType   = [string]$r.type
+            _error          = [string]$r.errorText
+            _blockedReason  = [string]$r.blockedReason
+            _canceled       = [bool]$r.canceled
+        }
+    }
+
+    if ($null -eq $minStartSec) {
+        $startTs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
+    } else {
+        $startTs = $minStartSec
+    }
+
+    $onLoadMs = -1
+    if ($null -ne $loadTs -and $null -ne $minStartSec) {
+        $onLoadMs = [math]::Max(0, [math]::Round(($loadTs - $minStartSec) * 1000, 2))
+    } elseif ($entries.Count -gt 0) {
+        $onLoadMs = [math]::Round((($entries | Measure-Object -Property time -Maximum).Maximum), 2)
+    }
+
+    $onContentLoadMs = -1
+    if ($null -ne $domContentTs -and $null -ne $minStartSec) {
+        $onContentLoadMs = [math]::Max(0, [math]::Round(($domContentTs - $minStartSec) * 1000, 2))
+    } elseif ($onLoadMs -ge 0) {
+        $onContentLoadMs = $onLoadMs
+    }
+
+    $har = [ordered]@{
+        log = [ordered]@{
+            version = '1.2'
+            creator = [ordered]@{ name = 'PowerShell-WebAccessDiagnostics'; version = '1.0' }
+            pages = @([ordered]@{
+                startedDateTime = $script:epoch.AddSeconds([double]$startTs).ToString('o')
+                id              = 'page_1'
+                title           = $TargetUrl
+                pageTimings     = [ordered]@{ onContentLoad = $onContentLoadMs; onLoad = $onLoadMs }
+            })
+            entries = @($entries)
+        }
+    }
+
+    $har | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $OutPath -Encoding UTF8
+    return $OutPath
+}
+
+function New-BrowserArtifacts {
+    param(
+        [Parameter(Mandatory = $true)][string] $Browser,
+        [Parameter(Mandatory = $true)][string] $TargetUrl,
+        [Parameter(Mandatory = $true)][string] $NetLog,
+        [Parameter(Mandatory = $true)][string] $Har,
+        [Parameter(Mandatory = $true)][int] $Port,
+        [Parameter(Mandatory = $true)][int] $Seconds,
+        [string] $ProxyServer = ''
+    )
+
+    $ws = $null
+    $proc = $null
+
+    try {
+        Write-RunLog -Level Info -Message ('Launch browser for HAR/Network log: {0}' -f $TargetUrl)
+
+        $args = @(
+            '--headless=new',
+            '--disable-gpu',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-extensions',
+            '--remote-allow-origins=*',
+            "--remote-debugging-port=$Port",
+            "--log-net-log=$NetLog",
+            '--net-log-capture-mode=Default'
+        )
+
+        if ($ProxyServer) { $args += "--proxy-server=$ProxyServer" }
+        $args += 'about:blank'
+
+        $quotedArgs = $args | ForEach-Object {
+            if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
+        }
+
+        $proc = Start-Process -FilePath $Browser -ArgumentList $quotedArgs -WindowStyle Hidden -PassThru
+        Write-RunLog -Level Debug -Message ('Browser process started, PID={0}' -f $proc.Id)
+
+        $tabs = $null
+        for ($i = 0; $i -lt 40; $i++) {
+            try {
+                $tabs = Invoke-RestMethod "http://127.0.0.1:$Port/json/list" -TimeoutSec 1
+                if ($tabs) { break }
+            } catch {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+
+        if (-not $tabs) {
+            Add-Finding 'HAR' 'Warn' 'Cannot connect to browser DevTools endpoint; HAR generation failed.'
+            return
+        }
+
+        $tab = $tabs | Where-Object { $_.type -eq 'page' } | Select-Object -First 1
+        if (-not $tab) {
+            try {
+                $tab = Invoke-RestMethod -Method Put "http://127.0.0.1:$Port/json/new?about:blank" -TimeoutSec 5
+            } catch {
+                try {
+                    $tab = Invoke-RestMethod "http://127.0.0.1:$Port/json/new?about:blank" -TimeoutSec 5
+                } catch {}
+            }
+        }
+
+        if (-not $tab -or -not $tab.webSocketDebuggerUrl) {
+            Add-Finding 'HAR' 'Warn' 'No DevTools WebSocket URL available; HAR generation failed.'
+            return
+        }
+
+        $ws = [Net.WebSockets.ClientWebSocket]::new()
+        $ws.ConnectAsync([Uri]$tab.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        Write-RunLog -Level Debug -Message 'DevTools WebSocket connected.'
+
+        Send-Cdp $ws 1 'Network.enable' @{}
+        Send-Cdp $ws 2 'Network.setCacheDisabled' @{ cacheDisabled = $true }
+        Send-Cdp $ws 3 'Page.enable' @{}
+        Send-Cdp $ws 4 'Page.navigate' @{ url = $TargetUrl }
+        Write-RunLog -Level Info -Message 'CDP enabled: Network, Page, DisableCache=true, PreserveLog equivalent by collecting all events.'
+
+        $events = @()
+        $loadAt = $null
+        foreach ($m in (Receive-Cdp -Ws $ws -TimeoutSeconds $Seconds)) {
+            $events += $m
+            if ($m.method -eq 'Page.loadEventFired') { $loadAt = Get-Date }
+            if ($loadAt -and ((Get-Date) - $loadAt).TotalSeconds -ge 3) { break }
+        }
+
+        Write-RunLog -Level Info -Message ('DevTools events collected: {0}' -f $events.Count)
+        if ($events.Count -eq 0) {
+            Add-Finding 'HAR' 'Warn' 'No DevTools network event was collected.'
+            return
+        }
+
+        New-HarFromCdpEvents -Events $events -TargetUrl $TargetUrl -OutPath $Har | Out-Null
+        Add-Finding 'HAR' 'OK' ('HAR generated: {0}' -f $Har)
+
+        if (Test-Path -LiteralPath $NetLog) {
+            Add-Finding 'NetLog' 'OK' ('Browser Network log generated: {0}' -f $NetLog)
+        } else {
+            Add-Finding 'NetLog' 'Warn' ('Browser Network log was not generated: {0}' -f $NetLog)
+        }
+    } catch {
+        Add-Finding 'HAR' 'Warn' ('Browser/HAR capture failed: {0}' -f $_.Exception.Message)
+    } finally {
+        if ($ws) {
+            try {
+                $ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            } catch {}
+            $ws.Dispose()
+        }
+
+        if ($proc -and -not $proc.HasExited) {
+            Start-Sleep -Seconds 2
+            try { Stop-Process -Id $proc.Id -Force } catch {}
+        }
+    }
+}
+
+function Analyze-NetLogFile {
+    param(
+        [AllowNull()][string] $Path,
+        [Parameter(Mandatory = $true)][string] $HostName
+    )
+
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        Add-Finding 'NetLog' 'Warn' ('Browser Network log not found: {0}' -f $Path)
+        return [pscustomobject]@{ Host = $HostName; MatchedEvents = 0; Errors = @(); Path = $Path }
+    }
+
+    Write-RunLog -Level Info -Message ('Analyzing Browser Network log for {0}: {1}' -f $HostName, $Path)
+    $rawText = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    $events = @()
+    $whole = $null
+
+    try { $whole = $rawText | ConvertFrom-Json -ErrorAction Stop } catch {}
+
+    if ($whole -and $whole.events) {
+        foreach ($e in $whole.events) {
+            $rawEvent = $e | ConvertTo-Json -Compress -Depth 8
+            if ($rawEvent -match [regex]::Escape($HostName)) { $events += $e }
+        }
+    } else {
+        foreach ($line in ($rawText -split "`r?`n")) {
+            if ($line -match [regex]::Escape($HostName)) {
+                $clean = $line.Trim().TrimEnd(',')
+                if (-not $clean.StartsWith('{')) { continue }
+                try { $events += ($clean | ConvertFrom-Json) } catch {}
+            }
+        }
+    }
+
+    $errors = @()
+    foreach ($e in $events) {
+        $p = $e.params
+        if (-not $p) { continue }
+
+        $err = $null
+        if ($p.PSObject.Properties.Name -contains 'net_error') { $err = $p.net_error }
+        elseif ($p.PSObject.Properties.Name -contains 'error') { $err = $p.error }
+        elseif ($p.PSObject.Properties.Name -contains 'error_code') { $err = $p.error_code }
+
+        if ($err -and ([string]$err -ne '0') -and ([string]$err -notmatch 'OK')) {
+            $who = ''
+            if ($p.url) { $who = [string]$p.url }
+            elseif ($p.host) { $who = [string]$p.host }
+            elseif ($p.hostname) { $who = [string]$p.hostname }
+
+            $errors += [pscustomobject][ordered]@{
+                Host        = $HostName
+                Url         = $who
+                EventType   = [string]$e.type
+                RawError    = [string]$err
+                Cause       = Get-ErrorCause -ErrorText ([string]$err)
+            }
+        }
+    }
+
+    if ($errors.Count -gt 0) {
+        $netLogReason = @($errors | Select-Object -First 30 | ForEach-Object {
+            ('{0} | raw={1} | cause={2}' -f $_.Url, $_.RawError, $_.Cause)
+        }) -join ' || '
+        Add-Finding 'NetLog' 'Error' ('Browser Network log has {0} error event(s) for {1}' -f $errors.Count, $HostName) `
+            -Reason $netLogReason `
+            -Url ([string]$errors[0].Url) `
+            -StatusCode '' `
+            -RemoteAddress ''
+    } else {
+        Add-Finding 'NetLog' 'OK' ('Browser Network log has no net_error for {0}' -f $HostName)
+    }
+
+    return [pscustomobject]@{
+        Host          = $HostName
+        MatchedEvents = $events.Count
+        Errors        = @($errors)
+        Path          = $Path
+    }
+}
+
+# ---------------- Wireshark helpers ----------------
+
+function Find-Tshark {
+    param([string] $CustomPath)
+
+    if ($CustomPath) {
+        if (Test-Path -LiteralPath $CustomPath) { return (Resolve-Path -LiteralPath $CustomPath).Path }
+    }
+
+    $cmd = Get-Command tshark.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $candidates = @(
+        "$env:ProgramFiles\Wireshark\tshark.exe",
+        "${env:ProgramFiles(x86)}\Wireshark\tshark.exe"
+    )
+
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+
+    return ''
+}
+
+function Start-TsharkCapture {
+    param(
+        [Parameter(Mandatory = $true)][string] $Executable,
+        [Parameter(Mandatory = $true)][string] $OutputFile,
+        [Parameter(Mandatory = $true)][int] $DurationSeconds
+    )
+
+    $filter = 'port 53 or port 80 or port 443 or port 8080 or port 8443'
+    $argLine = '-i 1 -f "{0}" -a duration:{1} -w "{2}"' -f $filter, $DurationSeconds, $OutputFile
+    return Start-Process -FilePath $Executable -ArgumentList $argLine -WindowStyle Hidden -PassThru
+}
+
+function Invoke-TsharkFields {
+    param(
+        [Parameter(Mandatory = $true)][string] $Executable,
+        [Parameter(Mandatory = $true)][string] $PcapFile,
+        [Parameter(Mandatory = $true)][string] $DisplayFilter,
+        [Parameter(Mandatory = $true)][string[]] $Fields
+    )
+
+    $args = @('-r', $PcapFile, '-Y', $DisplayFilter, '-T', 'fields')
+    foreach ($field in $Fields) { $args += @('-e', $field) }
+    return @(& $Executable @args 2>$null)
+}
+
+function Get-TsharkPart {
+    param([AllowNull()][string[]] $Parts, [int] $Index)
+
+    if ($null -eq $Parts -or $Index -ge $Parts.Count) { return '' }
+    return [string]$Parts[$Index]
+}
+
+function Analyze-PcapFile {
+    param(
+        [Parameter(Mandatory = $true)][string] $Executable,
+        [Parameter(Mandatory = $true)][string] $PcapFile,
+        [Parameter(Mandatory = $true)][object[]] $TargetUrls
+    )
+
+    Write-RunLog -Level Info -Message 'Reading DNS packets from pcapng.'
+    $dnsLines = @(Invoke-TsharkFields -Executable $Executable -PcapFile $PcapFile -DisplayFilter 'dns' -Fields @('frame.number','ip.src','ip.dst','dns.qry.name','dns.a','dns.resp.name','dns.flags.rcode'))
+    Write-RunLog -Level Info -Message ('DNS packet lines: {0}' -f $dnsLines.Count)
+
+    Write-RunLog -Level Info -Message 'Reading TCP packets from pcapng.'
+    $tcpLines = @(Invoke-TsharkFields -Executable $Executable -PcapFile $PcapFile -DisplayFilter 'tcp' -Fields @('frame.number','ip.src','ip.dst','tcp.srcport','tcp.dstport','tcp.flags.str','tcp.analysis.retransmission','tcp.stream'))
+    Write-RunLog -Level Info -Message ('TCP packet lines: {0}' -f $tcpLines.Count)
+
+    Write-RunLog -Level Info -Message 'Reading TLS packets from pcapng.'
+    $tlsLines = @(Invoke-TsharkFields -Executable $Executable -PcapFile $PcapFile -DisplayFilter 'tls' -Fields @('frame.number','ip.src','ip.dst','tcp.srcport','tcp.dstport','tls.handshake.type','tls.handshake.extensions_server_name','tls.alert_message.desc'))
+    Write-RunLog -Level Info -Message ('TLS packet lines: {0}' -f $tlsLines.Count)
+
+    Write-RunLog -Level Info -Message 'Reading HTTP packets from pcapng.'
+    $httpLines = @(Invoke-TsharkFields -Executable $Executable -PcapFile $PcapFile -DisplayFilter 'http' -Fields @('frame.number','ip.src','ip.dst','tcp.srcport','tcp.dstport','http.request.method','http.host','http.request.uri','http.response.code','http.location'))
+    Write-RunLog -Level Info -Message ('HTTP packet lines: {0}' -f $httpLines.Count)
+
+    $reports = @()
+    foreach ($entry in $TargetUrls) {
+        $target = [pscustomobject]$entry
+        $hostName = $target.Host
+        $port = [int]$target.Port
+        Write-RunLog -Level Debug -Message ('Analyzing packet address: {0}:{1}' -f $hostName, $port)
+
+        $matchingDns = @($dnsLines | Where-Object {
+            $parts = @($_ -split "`t")
+            ((Get-TsharkPart $parts 3) -ieq $hostName) -or ((Get-TsharkPart $parts 5) -ieq $hostName)
+        })
+
+        $matchingHttp = @($httpLines | Where-Object {
+            $parts = @($_ -split "`t")
+            ((Get-TsharkPart $parts 6) -ieq $hostName)
+        })
+
+        $matchingTls = @($tlsLines | Where-Object {
+            $parts = @($_ -split "`t")
+            ((Get-TsharkPart $parts 6) -ieq $hostName)
+        })
+
+        $destIps = @()
+        foreach ($line in $matchingDns) {
+            $parts = @($line -split "`t")
+            $a = Get-TsharkPart $parts 4
+            if ($a) { $destIps += $a }
+        }
+
+        $matchingTcp = @($tcpLines | Where-Object {
+            $parts = @($_ -split "`t")
+            $dstPort = Get-TsharkPart $parts 4
+            if ($dstPort -eq [string]$port) {
+                if ($destIps.Count -eq 0) { return $true }
+                $dstIp = Get-TsharkPart $parts 2
+                return ($destIps -contains $dstIp)
+            }
+            return $false
+        })
+
+        $syn = @($matchingTcp | Where-Object { (Get-TsharkPart (@($_ -split "`t")) 5) -match 'SYN' -and (Get-TsharkPart (@($_ -split "`t")) 5) -notmatch 'ACK' })
+        $synAck = @($matchingTcp | Where-Object { (Get-TsharkPart (@($_ -split "`t")) 5) -match 'SYN' -and (Get-TsharkPart (@($_ -split "`t")) 5) -match 'ACK' })
+        $rst = @($matchingTcp | Where-Object { (Get-TsharkPart (@($_ -split "`t")) 5) -match 'RST' })
+        $retrans = @($matchingTcp | Where-Object { (Get-TsharkPart (@($_ -split "`t")) 6) -eq '1' })
+
+        $conclusion = 'UNKNOWN'
+        if ($matchingDns.Count -eq 0) {
+            $conclusion = 'NO_DNS_TRAFFIC_OR_CACHE'
+        } elseif ($destIps.Count -eq 0 -and $matchingDns.Count -gt 0) {
+            $conclusion = 'DNS_RESPONSE_WITHOUT_A_RECORD'
+        } elseif ($matchingTcp.Count -eq 0) {
+            $conclusion = 'NO_TCP_TRAFFIC_PROXY_OR_CACHE'
+        } elseif ($syn.Count -gt 0 -and $synAck.Count -eq 0) {
+            if ($port -notin @(80, 443) -and -not $target.PortOpened) {
+                $conclusion = 'PORT_BLOCKED_SUSPECTED'
+            } else {
+                $conclusion = 'TCP_CONNECT_FAILED'
+            }
+        } elseif ($rst.Count -gt 0) {
+            $conclusion = 'TCP_RESET'
+        } elseif ($matchingHttp.Count -gt 0) {
+            $codes = @($matchingHttp | ForEach-Object { Get-TsharkPart (@($_ -split "`t")) 8 } | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+            $bad = @($codes | Where-Object { $_ -ge 400 })
+            if ($bad.Count -gt 0) { $conclusion = 'HTTP_ERROR' } else { $conclusion = 'ADDRESS_OK' }
+        } elseif ($matchingTls.Count -gt 0) {
+            $conclusion = 'TLS_TRAFFIC_SEEN'
+        }
+
+        $reports += [pscustomobject][ordered]@{
+            Url             = $target.Url
+            Host            = $hostName
+            Port            = $port
+            DnsPackets      = $matchingDns.Count
+            TcpPackets      = $matchingTcp.Count
+            TlsPackets      = $matchingTls.Count
+            HttpPackets     = $matchingHttp.Count
+            SynCount        = $syn.Count
+            SynAckCount     = $synAck.Count
+            RstCount        = $rst.Count
+            Retransmissions = $retrans.Count
+            DestinationIPs  = @($destIps | Select-Object -Unique)
+            Conclusion      = $conclusion
+        }
+    }
+
+    return [pscustomobject]@{
+        CaptureFile    = $PcapFile
+        DnsLineCount   = $dnsLines.Count
+        TcpLineCount   = $tcpLines.Count
+        TlsLineCount   = $tlsLines.Count
+        HttpLineCount  = $httpLines.Count
+        AddressReports = @($reports)
+    }
+}
+
+function Get-FailedUrlsFromHars {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]] $HarFiles,
+
+        [int] $SlowThresholdMs = 5000
+    )
+
+    $failed = @()
+    $pageTimes = New-Object System.Collections.Generic.List[double]
+    $entriesForReport = @()
+
+    foreach ($harFile in $HarFiles) {
+        Write-RunLog -Level Info -Message ('Parsing HAR file: {0}' -f $harFile)
+        try {
+            $har = Get-Content -LiteralPath $harFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            Write-RunLog -Level Warn -Message ('HAR parse failed: {0}' -f $_.Exception.Message)
+            continue
+        }
+
+        if ($har.log.pages) {
+            foreach ($page in @($har.log.pages)) {
+                if ($page.pageTimings -and $null -ne $page.pageTimings.onLoad) {
+                    $pageLoadValue = [double]$page.pageTimings.onLoad
+                    if ($pageLoadValue -ge 0) {
+                        [void]$pageTimes.Add($pageLoadValue)
+                    }
+                }
+            }
+        }
+
+        foreach ($entry in @($har.log.entries)) {
+            $entriesForReport += $entry
+            $url = ''
+            if ($entry.request -and $entry.request.url) { $url = [string]$entry.request.url }
+            if (-not $url) { continue }
+
+            $status = 0
+            if ($entry.response -and $entry.response.status) { $status = [int]$entry.response.status }
+            $errorText = ''
+            if ($entry._error) { $errorText = [string]$entry._error }
+            elseif ($entry.response -and $entry.response._error) { $errorText = [string]$entry.response._error }
+            elseif ($entry._blockedReason) { $errorText = 'Blocked: ' + [string]$entry._blockedReason }
+
+            $timeMs = 0
+            if ($entry.time) { $timeMs = [math]::Round([double]$entry.time, 2) }
+            $resourceType = ''
+            if ($entry._resourceType) { $resourceType = [string]$entry._resourceType }
+
+            $reason = ''
+            if ($errorText) {
+                $reason = 'NETWORK_OR_BLOCK_ERROR'
+            } elseif ($status -eq 0) {
+                $reason = 'NO_RESPONSE'
+            } elseif ($status -ge 500) {
+                $reason = 'HTTP_5XX'
+            } elseif ($status -ge 400) {
+                $reason = 'HTTP_4XX'
+            } elseif ($timeMs -gt $SlowThresholdMs) {
+                $reason = 'SLOW_RESPONSE'
+            }
+
+            if ($reason) {
+                $failed += [pscustomobject][ordered]@{
+                    Url          = $url
+                    Status       = $status
+                    Error        = $errorText
+                    ResourceType = $resourceType
+                    TimeMs       = $timeMs
+                    ReasonCode   = $reason
+                    HarFile      = $harFile
+                }
+            }
+        }
+    }
+
+    $grouped = @($failed | Group-Object Url | ForEach-Object {
+        $first = $_.Group[0]
+        [pscustomobject][ordered]@{
+            Url          = $_.Name
+            Status       = (($_.Group.Status | Where-Object { $_ -gt 0 } | Select-Object -Unique) -join ',')
+            Error        = (($_.Group.Error | Where-Object { $_ } | Select-Object -Unique) -join ' | ')
+            ResourceType = $first.ResourceType
+            MaxTimeMs    = ($_.Group.TimeMs | Measure-Object -Maximum).Maximum
+            FailedCount  = $_.Count
+            ReasonCode   = (($_.Group.ReasonCode | Select-Object -Unique) -join ',')
+            HarFile      = $first.HarFile
+        }
+    } | Sort-Object FailedCount -Descending)
+
+    $avgPageLoad = -1
+    if ($pageTimes.Count -gt 0) {
+        $avgPageLoad = [math]::Round((($pageTimes | Measure-Object -Average).Average), 2)
+    }
+
+    return [pscustomobject]@{
+        FailedUrls      = $grouped
+        HarEntries      = @($entriesForReport)
+        AvgPageLoadMs   = $avgPageLoad
+        PageLoadSamples = $pageTimes.Count
+        HarFileCount    = $HarFiles.Count
+    }
+}
+
+function Get-HarRemoteAddress {
+    param($Entry)
+
+    $ip = ''
+    $port = ''
+
+    if ($Entry.serverIPAddress) {
+        $ip = [string]$Entry.serverIPAddress
+    } elseif ($Entry.response -and $Entry.response._remoteIPAddress) {
+        $ip = [string]$Entry.response._remoteIPAddress
+    }
+
+    if ($Entry.connection) {
+        $port = [string]$Entry.connection
+    } elseif ($Entry.response -and $Entry.response._remotePort) {
+        $port = [string]$Entry.response._remotePort
+    }
+
+    if ($ip -and $port) { return ('{0}:{1}' -f $ip, $port) }
+    return $ip
+}
+
+function Resolve-RemoteAddressForUrl {
+    param(
+        [Parameter(Mandatory = $true)][string] $Url,
+        [AllowNull()][object[]] $DnsResults,
+        [AllowNull()][object] $PacketAnalysis,
+        [AllowNull()][object[]] $Targets
+    )
+
+    $hostName = ''
+    $port = 80
+    try {
+        $uri = [Uri]$Url
+        $hostName = $uri.Host.ToLowerInvariant()
+        $port = $uri.Port
+    } catch {
+        return ''
+    }
+
+    $ips = @()
+    foreach ($dns in @($DnsResults)) {
+        if ($dns.Domain -ieq $hostName -and $dns.Success) {
+            $ips += @($dns.IPAddresses)
+        }
+    }
+
+    if ($ips.Count -eq 0 -and $PacketAnalysis -and $PacketAnalysis.AddressReports) {
+        foreach ($report in @($PacketAnalysis.AddressReports)) {
+            if ($report.Url -eq $Url -or $report.Host -ieq $hostName) {
+                $ips += @($report.DestinationIPs)
+                if ($report.Port) { $port = [int]$report.Port }
+            }
+        }
+    }
+
+    $ips = @($ips | Where-Object { $_ } | Select-Object -Unique)
+    if ($ips.Count -eq 0) { return '' }
+    return ('{0}:{1}' -f (($ips | Select-Object -First 8) -join ','), $port)
+}
+
+function New-AccessResults {
+    param(
+        [AllowNull()][object[]] $HarEntries,
+        [AllowNull()][object[]] $HttpResults,
+        [AllowNull()][object[]] $DnsResults,
+        [AllowNull()][object] $PacketAnalysis,
+        [AllowNull()][object[]] $Targets
+    )
+
+    $results = @()
+
+    foreach ($entry in @($HarEntries)) {
+        $url = ''
+        $method = ''
+        if ($entry.request) {
+            $url = [string]$entry.request.url
+            $method = [string]$entry.request.method
+        }
+        if (-not $url) { continue }
+
+        $status = 0
+        $statusText = ''
+        if ($entry.response) {
+            if ($entry.response.status) { $status = [int]$entry.response.status }
+            if ($entry.response.statusText) { $statusText = [string]$entry.response.statusText }
+        }
+
+        $errorText = ''
+        if ($entry._error) { $errorText = [string]$entry._error }
+        elseif ($entry.response -and $entry.response._error) { $errorText = [string]$entry.response._error }
+        elseif ($entry._blockedReason) { $errorText = 'Blocked: ' + [string]$entry._blockedReason }
+
+        $reason = ''
+        if ($errorText) {
+            $reason = Get-ErrorCause -ErrorText $errorText
+        } elseif ($status -eq 0) {
+            $reason = 'NO_RESPONSE'
+        } elseif ($status -ge 500) {
+            $reason = 'HTTP_5XX'
+        } elseif ($status -ge 400) {
+            $reason = 'HTTP_4XX'
+        }
+
+        $results += [pscustomobject][ordered]@{
+            Source        = 'HAR'
+            Url           = $url
+            Method        = $method
+            ResourceType  = [string]$entry._resourceType
+            StatusCode    = $status
+            StatusText    = $statusText
+            RemoteAddress = Get-HarRemoteAddress -Entry $entry
+            Error         = $errorText
+            Reason        = $reason
+        }
+    }
+
+    foreach ($http in @($HttpResults)) {
+        $status = 0
+        if ($http.HttpStatus -and [string]$http.HttpStatus -match '^\d+$') {
+            $status = [int]$http.HttpStatus
+        }
+
+        $reason = ''
+        if ($http.Block -and $http.Block.Detected) {
+            $reason = 'IBOSS_BLOCK_PAGE; Category={0}; Group={1}' -f $http.Block.Category, $http.Block.GroupName
+        } elseif ($http.Error) {
+            $reason = Get-ErrorCause -ErrorText ([string]$http.Error)
+        } elseif ($status -ge 400) {
+            $reason = 'HTTP_{0}' -f $status
+        }
+
+        $results += [pscustomobject][ordered]@{
+            Source        = 'HTTPFetch'
+            Url           = [string]$http.Url
+            Method        = 'GET'
+            ResourceType  = 'document'
+            StatusCode    = $status
+            StatusText    = ''
+            RemoteAddress = Resolve-RemoteAddressForUrl -Url ([string]$http.Url) -DnsResults $DnsResults -PacketAnalysis $PacketAnalysis -Targets $Targets
+            Error         = [string]$http.Error
+            Reason        = $reason
+        }
+    }
+
+    foreach ($packet in @($PacketAnalysis.AddressReports)) {
+        $remote = ''
+        if ($packet.DestinationIPs) {
+            $remote = ('{0}:{1}' -f (($packet.DestinationIPs | Select-Object -First 8) -join ','), $packet.Port)
+        }
+
+        $results += [pscustomobject][ordered]@{
+            Source        = 'Packet'
+            Url           = [string]$packet.Url
+            Method        = ''
+            ResourceType  = 'address'
+            StatusCode    = ''
+            StatusText    = ''
+            RemoteAddress = $remote
+            Error         = ''
+            Reason        = [string]$packet.Conclusion
+        }
+    }
+
+    return @($results)
+}
+
+function New-HtmlSummary {
+    param(
+        [Parameter(Mandatory = $true)][string] $Path,
+        [Parameter(Mandatory = $true)][object] $Report
+    )
+
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.AppendLine('<!DOCTYPE html>')
+    [void]$sb.AppendLine('<html lang="en"><head><meta charset="utf-8"><title>Web Access Diagnostics</title>')
+    [void]$sb.AppendLine('<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222;background:#f7f8fa}h1{font-size:24px}h2{font-size:18px;margin-top:24px}table{border-collapse:collapse;width:100%;background:#fff}th,td{border:1px solid #ddd;padding:6px 10px;text-align:left;vertical-align:top;font-size:13px}th{background:#f0f2f5}.OK{color:#067d17}.Info{color:#1677ff}.Warn{color:#ad6800}.Error{color:#a8071a;font-weight:bold}.mono{font-family:Consolas,monospace;word-break:break-all}</style>')
+    [void]$sb.AppendLine('</head><body>')
+    [void]$sb.AppendLine('<h1>Web Access Diagnostics Report</h1>')
+    [void]$sb.AppendLine(('<p>Run ID: <span class="mono">{0}</span><br>Run Directory: <span class="mono">{1}</span><br>Generated At: {2}</p>' -f $Report.RunId, $Report.RunDir, $Report.GeneratedAt))
+
+    [void]$sb.AppendLine('<h2>Findings</h2>')
+    [void]$sb.AppendLine('<table><thead><tr><th>Time</th><th>Source</th><th>Level</th><th>Message</th><th>Reason</th><th>URL</th><th>Status</th><th>Remote Address</th></tr></thead><tbody>')
+    foreach ($f in $Report.Findings) {
+        [void]$sb.AppendLine(('<tr><td>{0}</td><td>{1}</td><td class="{2}">{2}</td><td>{3}</td><td>{4}</td><td class="mono">{5}</td><td>{6}</td><td class="mono">{7}</td></tr>' -f `
+            $f.Time,
+            $f.Source,
+            $f.Level,
+            [Net.WebUtility]::HtmlEncode($f.Message),
+            [Net.WebUtility]::HtmlEncode($f.Reason),
+            [Net.WebUtility]::HtmlEncode($f.Url),
+            [Net.WebUtility]::HtmlEncode($f.StatusCode),
+            [Net.WebUtility]::HtmlEncode($f.RemoteAddress)))
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    [void]$sb.AppendLine('<h2>Accessed URLs</h2>')
+    [void]$sb.AppendLine('<table><thead><tr><th>Source</th><th>URL</th><th>Method</th><th>Type</th><th>Status</th><th>Status Text</th><th>Remote Address</th><th>Error</th><th>Reason</th></tr></thead><tbody>')
+    foreach ($a in $Report.AccessResults) {
+        [void]$sb.AppendLine(('<tr><td>{0}</td><td class="mono">{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td class="mono">{6}</td><td>{7}</td><td>{8}</td></tr>' -f `
+            [Net.WebUtility]::HtmlEncode($a.Source),
+            [Net.WebUtility]::HtmlEncode($a.Url),
+            [Net.WebUtility]::HtmlEncode($a.Method),
+            [Net.WebUtility]::HtmlEncode($a.ResourceType),
+            [Net.WebUtility]::HtmlEncode($a.StatusCode),
+            [Net.WebUtility]::HtmlEncode($a.StatusText),
+            [Net.WebUtility]::HtmlEncode($a.RemoteAddress),
+            [Net.WebUtility]::HtmlEncode($a.Error),
+            [Net.WebUtility]::HtmlEncode($a.Reason)))
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    [void]$sb.AppendLine('<h2>Failed URLs</h2>')
+    [void]$sb.AppendLine('<table><thead><tr><th>URL</th><th>Status</th><th>Error</th><th>Type</th><th>Max ms</th><th>Count</th><th>Reason</th></tr></thead><tbody>')
+    foreach ($u in $Report.HarAnalysis.FailedUrls) {
+        [void]$sb.AppendLine(('<tr><td class="mono">{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td></tr>' -f `
+            [Net.WebUtility]::HtmlEncode($u.Url), $u.Status, [Net.WebUtility]::HtmlEncode($u.Error), $u.ResourceType, $u.MaxTimeMs, $u.FailedCount, $u.ReasonCode))
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    [void]$sb.AppendLine('<h2>Network Log Errors</h2>')
+    [void]$sb.AppendLine('<table><thead><tr><th>Host</th><th>URL</th><th>Event</th><th>Raw Error</th><th>Cause</th></tr></thead><tbody>')
+    foreach ($e in $Report.NetLogAnalysis.Errors) {
+        [void]$sb.AppendLine(('<tr><td>{0}</td><td class="mono">{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f `
+            [Net.WebUtility]::HtmlEncode($e.Host), [Net.WebUtility]::HtmlEncode($e.Url), [Net.WebUtility]::HtmlEncode($e.EventType), [Net.WebUtility]::HtmlEncode($e.RawError), [Net.WebUtility]::HtmlEncode($e.Cause)))
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    [void]$sb.AppendLine('<h2>Packet Address Summary</h2>')
+    [void]$sb.AppendLine('<table><thead><tr><th>URL</th><th>Host</th><th>Port</th><th>DNS</th><th>TCP</th><th>TLS</th><th>HTTP</th><th>Conclusion</th></tr></thead><tbody>')
+    foreach ($a in $Report.PacketAnalysis.AddressReports) {
+        [void]$sb.AppendLine(('<tr><td class="mono">{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td></tr>' -f `
+            [Net.WebUtility]::HtmlEncode($a.Url), $a.Host, $a.Port, $a.DnsPackets, $a.TcpPackets, $a.TlsPackets, $a.HttpPackets, $a.Conclusion))
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    [void]$sb.AppendLine('</body></html>')
+    $sb.ToString() | Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
+# ---------------- main ----------------
+
+$script:RunDir = New-RunDirectory -BaseDir $script:ScriptDir
+$script:RunId = Split-Path -Leaf $script:RunDir
+Set-Content -LiteralPath (Join-Path $script:RunDir 'run.log') -Value ('Run start: {0}' -f (Get-Date).ToString('o')) -Encoding UTF8
+
+Write-RunLog -Level Info -Message ('Script directory: {0}' -f $script:ScriptDir)
+Write-RunLog -Level OK -Message ('Run directory created: {0}' -f $script:RunId)
+Write-RunLog -Level Info -Message ('All scripts are integrated into this single PowerShell file.')
+
+$urls = @(Expand-CommaList -Values $Url | Select-Object -Unique)
+$PacUrl = @(Expand-CommaList -Values $PacUrl | Select-Object -Unique)
+$LocalPacPath = @(Expand-CommaList -Values $LocalPacPath | Select-Object -Unique)
+$targets = @()
+
+foreach ($rawUrl in $urls) {
+    try {
+        $normalized = Normalize-Url -Value $rawUrl
+        $uri = [Uri]$normalized
+        $defaultPort = if ($uri.Scheme -eq 'https') { 443 } else { 80 }
+        $port = if ($uri.IsDefaultPort) { $defaultPort } else { $uri.Port }
+        $targets += [pscustomobject][ordered]@{
+            Url        = $normalized
+            Host       = $uri.Host.ToLowerInvariant()
+            Port       = $port
+            Scheme     = $uri.Scheme
+            Path       = $uri.AbsolutePath
+            PortOpened = ($port -in @(80, 443))
+        }
+    } catch {
+        Add-Finding 'Summary' 'Error' ('Invalid URL skipped: {0} ({1})' -f $rawUrl, $_.Exception.Message)
+    }
+}
+
+Write-RunLog -Level Info -Message ('Normalized targets: {0}' -f $targets.Count)
+
+if ($targets.Count -eq 0) {
+    Add-Finding 'Summary' 'Error' 'No valid URL to check.'
+    throw 'No valid URL to check.'
+}
+
+# DNS checks
+Write-RunLog -Level Info -Message 'Starting DNS checks.'
+$dnsResults = @()
+$nslookupIo = $null
+
+if (-not $SkipNslookupIoCheck) {
+    Write-RunLog -Level Info -Message 'Checking nslookup.io availability.'
+    $nslookupIo = Test-NslookupIoSite
+    if ($nslookupIo.Reachable) {
+        Add-Finding 'DNS' 'OK' ('nslookup.io reachable, HTTP {0}' -f $nslookupIo.HttpStatus)
+    } else {
+        Add-Finding 'DNS' 'Warn' ('nslookup.io not reachable: {0}' -f $nslookupIo.Error)
+    }
+}
+
+$localDnsServers = @(Get-LocalDnsServers)
+Write-RunLog -Level Info -Message ('Local DNS servers found: {0}' -f $localDnsServers.Count)
+
+foreach ($target in $targets) {
+    foreach ($dns in $localDnsServers) {
+        Write-RunLog -Level Debug -Message ('Resolving {0} via local DNS {1}' -f $target.Host, $dns.Server)
+        $r = Resolve-DomainViaServer -Domain $target.Host -Server $dns.Server
+        $dnsResults += [pscustomobject]@{
+            Category    = 'Local'
+            Url         = $target.Url
+            Domain      = $target.Host
+            Server      = $dns.Server
+            Success     = $r.Success
+            IPAddresses = @($r.IPAddresses)
+            Errors      = @($r.Errors)
+            ElapsedMs   = $r.ElapsedMs
+        }
+    }
+
+    if (-not $SkipExternalDns) {
+        foreach ($provider in @(
+            @{ Name = 'Cloudflare'; Endpoint = 'https://cloudflare-dns.com/dns-query' },
+            @{ Name = 'Google'; Endpoint = 'https://dns.google/resolve' }
+        )) {
+            Write-RunLog -Level Info -Message ('Resolving {0} via {1} DNS JSON endpoint.' -f $target.Host, $provider.Name)
+            $r = Query-DnsJson -Provider $provider.Name -Endpoint $provider.Endpoint -Domain $target.Host
+            $dnsResults += [pscustomobject]@{
+                Category    = 'Public'
+                Url         = $target.Url
+                Domain      = $target.Host
+                Server      = $r.Provider
+                Success     = $r.Success
+                IPAddresses = @($r.ARecords + $r.AAAARecords)
+                Errors      = @($(if ($r.Error) { $r.Error } else { $r.Status }))
+                ElapsedMs   = $r.ElapsedMs
+            }
+        }
+    }
+}
+Save-Json -Object $dnsResults -Path (Join-Path $script:RunDir 'dns_results.json') | Out-Null
+Save-Csv -Object $dnsResults -Path (Join-Path $script:RunDir 'dns_results.csv') | Out-Null
+Write-RunLog -Level OK -Message 'DNS checks completed.'
+
+# PAC checks
+Write-RunLog -Level Info -Message 'Starting PAC checks.'
+$pacResults = @()
+
+foreach ($url in @($PacUrl | Where-Object { $_ })) {
+    Write-RunLog -Level Info -Message ('Fetching online PAC: {0}' -f $url)
+    $c = Get-PacContent -SourceType online -Source $url
+    $syntax = if ($c.Error) { $null } else { Test-PacSyntax -Source $c.Content }
+    $pacResults += [pscustomobject][ordered]@{
+        SourceType  = 'online'
+        Source      = $url
+        HttpStatus  = $c.HttpStatus
+        Length      = $c.Length
+        Sha256      = $c.Sha256
+        Error       = $c.Error
+        SyntaxValid = if ($syntax) { $syntax.SyntaxValid } else { $false }
+        HasEntry    = if ($syntax) { $syntax.HasEntryPoint } else { $false }
+        Errors      = if ($syntax) { $syntax.Errors } else { @($c.Error) }
+        Warnings    = if ($syntax) { $syntax.Warnings } else { @() }
+        ElapsedMs   = $c.ElapsedMs
+    }
+
+    if ($c.Error) {
+        Add-Finding 'PAC' 'Error' ('Online PAC fetch failed: {0} ({1})' -f $url, $c.Error)
+    } elseif (-not $syntax.SyntaxValid) {
+        Add-Finding 'PAC' 'Error' ('Online PAC syntax error: {0}' -f $url)
+    } else {
+        Add-Finding 'PAC' 'OK' ('Online PAC syntax OK: {0}' -f $url)
+    }
+}
+
+foreach ($path in @($LocalPacPath | Where-Object { $_ })) {
+    Write-RunLog -Level Info -Message ('Checking local PAC: {0}' -f $path)
+    $resolved = $null
+    if (Test-Path -LiteralPath $path) { $resolved = (Resolve-Path -LiteralPath $path).Path }
+
+    if (-not $resolved) {
+        $pacResults += [pscustomobject][ordered]@{
+            SourceType  = 'offline'
+            Source      = $path
+            HttpStatus  = ''
+            Length      = 0
+            Sha256      = ''
+            Error       = 'File not found.'
+            SyntaxValid = $false
+            HasEntry    = $false
+            Errors      = @('File not found.')
+            Warnings    = @()
+            ElapsedMs   = 0
+        }
+        Add-Finding 'PAC' 'Error' ('Local PAC not found: {0}' -f $path)
+        continue
+    }
+
+    $c = Get-PacContent -SourceType offline -Source $resolved
+    $syntax = if ($c.Error) { $null } else { Test-PacSyntax -Source $c.Content }
+    $pacResults += [pscustomobject][ordered]@{
+        SourceType  = 'offline'
+        Source      = $resolved
+        HttpStatus  = $c.HttpStatus
+        Length      = $c.Length
+        Sha256      = $c.Sha256
+        Error       = $c.Error
+        SyntaxValid = if ($syntax) { $syntax.SyntaxValid } else { $false }
+        HasEntry    = if ($syntax) { $syntax.HasEntryPoint } else { $false }
+        Errors      = if ($syntax) { $syntax.Errors } else { @($c.Error) }
+        Warnings    = if ($syntax) { $syntax.Warnings } else { @() }
+        ElapsedMs   = $c.ElapsedMs
+    }
+
+    if ($c.Error) {
+        Add-Finding 'PAC' 'Error' ('Local PAC read failed: {0} ({1})' -f $resolved, $c.Error)
+    } elseif (-not $syntax.SyntaxValid) {
+        Add-Finding 'PAC' 'Error' ('Local PAC syntax error: {0}' -f $resolved)
+    } else {
+        Add-Finding 'PAC' 'OK' ('Local PAC syntax OK: {0}' -f $resolved)
+    }
+}
+Save-Json -Object $pacResults -Path (Join-Path $script:RunDir 'pac_validation.json') | Out-Null
+Save-Csv -Object $pacResults -Path (Join-Path $script:RunDir 'pac_validation.csv') | Out-Null
+Write-RunLog -Level OK -Message 'PAC checks completed.'
+
+# HTTP fetch and iboss block page detection
+Write-RunLog -Level Info -Message 'Starting HTTP fetch and iboss block page detection.'
+$httpResults = @()
+
+foreach ($target in $targets) {
+    Write-RunLog -Level Info -Message ('HTTP fetch: {0}' -f $target.Url)
+    $fetch = Invoke-HttpFetch -TargetUrl $target.Url -ProxyServer $ProxyServer
+    $httpResults += [pscustomobject][ordered]@{
+        Url         = $fetch.Url
+        Success     = $fetch.Success
+        HttpStatus  = $fetch.HttpStatus
+        FinalUrl    = $fetch.FinalUrl
+        ContentType = $fetch.ContentType
+        Error       = $fetch.Error
+        ElapsedMs   = $fetch.ElapsedMs
+        Block       = $fetch.Block
+    }
+
+    $remoteForTarget = Resolve-RemoteAddressForUrl -Url $target.Url -DnsResults $dnsResults -PacketAnalysis $null -Targets $targets
+    if ($fetch.Block.Detected) {
+        $blockReason = 'Category={0}; GroupNum={1}; GroupName={2}; User={3}; ClientIp={4}; Node={5}; Time={6}' -f `
+            $fetch.Block.Category, $fetch.Block.GroupNum, $fetch.Block.GroupName, $fetch.Block.User, $fetch.Block.ClientIp, $fetch.Block.Node, $fetch.Block.Time
+        Add-Finding 'BlockPage' 'Error' ('iboss block page detected for {0}; Category={1}; Group={2}' -f $target.Url, $fetch.Block.Category, $fetch.Block.GroupName) `
+            -Reason $blockReason `
+            -Url $target.Url `
+            -StatusCode ([string]$fetch.HttpStatus) `
+            -RemoteAddress $remoteForTarget
+    } elseif ($fetch.Success) {
+        Add-Finding 'BlockPage' 'OK' ('HTTP fetch OK for {0}; status={1}; elapsed={2} ms' -f $target.Url, $fetch.HttpStatus, $fetch.ElapsedMs) `
+            -Url $target.Url `
+            -StatusCode ([string]$fetch.HttpStatus) `
+            -RemoteAddress $remoteForTarget
+    } else {
+        Add-Finding 'BlockPage' 'Warn' ('HTTP fetch failed for {0}: {1}' -f $target.Url, $fetch.Error) `
+            -Reason (Get-ErrorCause -ErrorText ([string]$fetch.Error)) `
+            -Url $target.Url `
+            -StatusCode ([string]$fetch.HttpStatus) `
+            -RemoteAddress $remoteForTarget
+    }
+}
+Save-Json -Object $httpResults -Path (Join-Path $script:RunDir 'http_checks.json') | Out-Null
+Save-Csv -Object $httpResults -Path (Join-Path $script:RunDir 'http_checks.csv') | Out-Null
+Write-RunLog -Level OK -Message 'HTTP fetch checks completed.'
+
+# Certificate and SSL Labs checks
+$certResults = @()
+$sslResults = @()
+
+if (-not $SkipCertificateCheck) {
+    Write-RunLog -Level Info -Message 'Starting local certificate and SSL Labs checks.'
+
+    foreach ($target in $targets) {
+        if ($target.Scheme -ne 'https') { continue }
+        if (Test-IsPrivateDomain -HostName $target.Host) {
+            Add-Finding 'Certificate' 'Warn' ('Skip certificate check for private/internal host: {0}' -f $target.Host)
+            continue
+        }
+
+        Write-RunLog -Level Info -Message ('Checking local TLS certificate: {0}:{1}' -f $target.Host, $target.Port)
+        $localCert = Test-TlsCertificate -HostName $target.Host -Port $target.Port
+        $certResults += [pscustomobject][ordered]@{
+            Url              = $target.Url
+            Host             = $target.Host
+            Port             = $target.Port
+            TcpConnected     = $localCert.TcpConnected
+            TlsConnected     = $localCert.TlsConnected
+            StrictValidation = $localCert.StrictValidationOk
+            ValidationErrors = $localCert.ValidationErrors
+            Subject          = $localCert.Subject
+            Issuer           = $localCert.Issuer
+            NotAfter         = $localCert.NotAfter
+            DnsNames         = @($localCert.DnsNames)
+            Error            = $localCert.Error
+        }
+
+        if ($localCert.TlsConnected) {
+            if ($localCert.StrictValidationOk) {
+                Add-Finding 'Certificate' 'OK' ('Local TLS certificate validation OK for {0}:{1}' -f $target.Host, $target.Port)
+            } else {
+                Add-Finding 'Certificate' 'Warn' ('Local TLS validation issue for {0}:{1}: {2}' -f $target.Host, $target.Port, $localCert.ValidationErrors)
+            }
+        } else {
+            Add-Finding 'Certificate' 'Error' ('Local TLS connect failed for {0}:{1}: {2}' -f $target.Host, $target.Port, $localCert.Error)
+        }
+
+        if (-not $SkipSslLabs) {
+            Write-RunLog -Level Info -Message ('Checking SSL Labs for {0}' -f $target.Host)
+            $ssl = Invoke-SslLabsCheck -HostName $target.Host -TimeoutSec $SslLabsTimeoutSec
+            $sslResults += [pscustomobject][ordered]@{
+                Url              = $target.Url
+                Host             = $target.Host
+                WebsiteReachable = $ssl.WebsiteReachable
+                WebsiteStatus    = $ssl.WebsiteStatus
+                ApiStatus        = $ssl.ApiStatus
+                Grade            = $ssl.Grade
+                Score            = $ssl.Score
+                Error            = $ssl.Error
+                CheckedAt        = $ssl.CheckedAt
+            }
+
+            if ($ssl.Grade) {
+                Add-Finding 'SSL Labs' 'OK' ('SSL Labs grade for {0}: {1}' -f $target.Host, $ssl.Grade)
+                if ($localCert.TlsConnected -and -not $localCert.StrictValidationOk) {
+                    Add-Finding 'Certificate' 'Warn' ('Local validation failed but SSL Labs result is available; check local root/iboss SSL Inspection certificate: {0}' -f $target.Host)
+                }
+            } else {
+                Add-Finding 'SSL Labs' 'Warn' ('SSL Labs result unavailable for {0}: {1}' -f $target.Host, $ssl.Error)
+            }
+        }
+    }
+}
+Save-Json -Object $certResults -Path (Join-Path $script:RunDir 'certificate_checks.json') | Out-Null
+Save-Csv -Object $certResults -Path (Join-Path $script:RunDir 'certificate_checks.csv') | Out-Null
+Save-Json -Object $sslResults -Path (Join-Path $script:RunDir 'ssl_labs.json') | Out-Null
+Save-Csv -Object $sslResults -Path (Join-Path $script:RunDir 'ssl_labs.csv') | Out-Null
+Write-RunLog -Level OK -Message 'Certificate checks completed.'
+
+# Wireshark capture integrated
+$packetAnalysis = [ordered]@{
+    CaptureFile    = ''
+    CaptureSkipped = $true
+    AddressReports = @()
+}
+$captureProc = $null
+$pcapPath = Join-Path $script:RunDir 'capture.pcapng'
+$tshark = Find-Tshark -CustomPath $TsharkPath
+
+if (-not $SkipPacketCapture) {
+    if (-not $tshark) {
+        Add-Finding 'Packet' 'Warn' 'tshark.exe not found. Wireshark capture skipped; no software installed.'
+    } else {
+        try {
+            Write-RunLog -Level Info -Message ('Starting Wireshark tshark capture for {0} seconds.' -f $CaptureSeconds)
+            $captureProc = Start-TsharkCapture -Executable $tshark -OutputFile $pcapPath -DurationSeconds $CaptureSeconds
+            Add-Finding 'Packet' 'Info' ('Wireshark tshark capture started: {0}' -f $tshark)
+        } catch {
+            Add-Finding 'Packet' 'Warn' ('Wireshark tshark capture failed to start: {0}' -f $_.Exception.Message)
+        }
+    }
+}
+
+# HAR / Browser Network log generation integrated
+$harFiles = @()
+$netLogFiles = @()
+$netLogAnalysis = @()
+
+if (-not $SkipBrowserArtifacts) {
+    Write-RunLog -Level Info -Message 'Starting integrated browser HAR / Network log generation.'
+    $browser = Find-Browser -Custom $BrowserPath
+
+    if (-not $browser) {
+        Add-Finding 'HAR' 'Warn' 'Browser not found; HAR/Network log generation skipped.'
+    } else {
+        Write-RunLog -Level Info -Message ('Browser selected: {0}' -f $browser)
+
+        for ($i = 0; $i -lt $targets.Count; $i++) {
+            $target = [pscustomobject]$targets[$i]
+            $siteName = 'site_{0:d2}_{1}' -f ($i + 1), (Get-SafeFileName $target.Host)
+            $siteDir = Join-Path $script:RunDir $siteName
+            New-Item -ItemType Directory -Path $siteDir -Force | Out-Null
+
+            $harPath = Join-Path $siteDir 'har.json'
+            $netLogPath = Join-Path $siteDir 'networklog.json'
+            $port = $DebugPortBase + $i
+
+            New-BrowserArtifacts -Browser $browser -TargetUrl $target.Url -NetLog $netLogPath -Har $harPath -Port $port -Seconds ([math]::Max(10, $CaptureSeconds)) -ProxyServer $ProxyServer
+
+            if (Test-Path -LiteralPath $harPath) { $harFiles += $harPath }
+            if (Test-Path -LiteralPath $netLogPath) { $netLogFiles += $netLogPath }
+            $netLogAnalysis += Analyze-NetLogFile -Path $netLogPath -HostName $target.Host
+        }
+    }
+    Write-RunLog -Level OK -Message 'Integrated browser artifact generation completed.'
+}
+
+# Wait for tshark and analyze pcap
+if ($captureProc) {
+    try {
+        Write-RunLog -Level Info -Message 'Waiting for Wireshark tshark capture to finish.'
+        $deadline = (Get-Date).AddSeconds($CaptureSeconds + 30)
+        while (-not $captureProc.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+            $captureProc.Refresh()
+        }
+        if (-not $captureProc.HasExited) {
+            Stop-Process -Id $captureProc.Id -Force -ErrorAction SilentlyContinue
+        }
+
+        if (Test-Path -LiteralPath $pcapPath) {
+            $packetAnalysis = Analyze-PcapFile -Executable $tshark -PcapFile $pcapPath -TargetUrls $targets
+            $packetAnalysis.CaptureSkipped = $false
+            Add-Finding 'Packet' 'Info' ('Packet analysis completed; address reports: {0}' -f $packetAnalysis.AddressReports.Count)
+        } else {
+            Add-Finding 'Packet' 'Warn' 'tshark capture did not generate pcapng file.'
+        }
+    } catch {
+        Add-Finding 'Packet' 'Warn' ('Packet analysis failed: {0}' -f $_.Exception.Message)
+    }
+}
+
+Save-Json -Object $packetAnalysis -Path (Join-Path $script:RunDir 'pcap_analysis.json') | Out-Null
+Save-Csv -Object $packetAnalysis.AddressReports -Path (Join-Path $script:RunDir 'pcap_address_summary.csv') | Out-Null
+
+# HAR analysis integrated
+Write-RunLog -Level Info -Message 'Starting HAR analysis and average speed calculation.'
+$harAnalysis = Get-FailedUrlsFromHars -HarFiles $harFiles -SlowThresholdMs 5000
+$accessResults = @(New-AccessResults -HarEntries $harAnalysis.HarEntries -HttpResults $httpResults -DnsResults $dnsResults -PacketAnalysis $packetAnalysis -Targets $targets)
+
+if ($harAnalysis.FailedUrls.Count -gt 0) {
+    $harReasonLines = @($harAnalysis.FailedUrls | Select-Object -First 30 | ForEach-Object {
+        ('{0} | status={1} | reason={2} | error={3}' -f $_.Url, $_.Status, $_.ReasonCode, $_.Error)
+    })
+    $firstFailed = $harAnalysis.FailedUrls[0]
+    Add-Finding 'HAR' 'Warn' ('HAR analysis completed; failed URLs: {0}; avg page load ms: {1}' -f $harAnalysis.FailedUrls.Count, $harAnalysis.AvgPageLoadMs) `
+        -Reason ($harReasonLines -join ' || ') `
+        -Url ([string]$firstFailed.Url) `
+        -StatusCode ([string]$firstFailed.Status) `
+        -RemoteAddress (Resolve-RemoteAddressForUrl -Url ([string]$firstFailed.Url) -DnsResults $dnsResults -PacketAnalysis $packetAnalysis -Targets $targets)
+} else {
+    Add-Finding 'HAR' 'OK' ('HAR analysis completed; failed URLs: 0; avg page load ms: {0}' -f $harAnalysis.AvgPageLoadMs)
+}
+
+Save-Json -Object $harAnalysis.FailedUrls -Path (Join-Path $script:RunDir 'failed_urls.json') | Out-Null
+Save-Csv -Object $harAnalysis.FailedUrls -Path (Join-Path $script:RunDir 'failed_urls.csv') | Out-Null
+Save-Json -Object $harAnalysis.HarEntries -Path (Join-Path $script:RunDir 'har_entries.json') | Out-Null
+Save-Json -Object $accessResults -Path (Join-Path $script:RunDir 'access_urls.json') | Out-Null
+Save-Csv -Object $accessResults -Path (Join-Path $script:RunDir 'access_urls.csv') | Out-Null
+Save-Json -Object $netLogAnalysis -Path (Join-Path $script:RunDir 'netlog_analysis.json') | Out-Null
+Write-RunLog -Level OK -Message ('HAR and Network log analysis completed; access URL rows: {0}' -f $accessResults.Count)
+
+# Final conclusion
+Write-RunLog -Level Info -Message 'Building final conclusion.'
+$errorFindings = @($script:Findings | Where-Object { $_.Level -eq 'Error' })
+$warnFindings = @($script:Findings | Where-Object { $_.Level -eq 'Warn' })
+$blockFindings = @($script:Findings | Where-Object { $_.Source -eq 'BlockPage' -and $_.Level -eq 'Error' })
+$harFailedCount = @($harAnalysis.FailedUrls).Count
+$netLogErrorCount = 0
+foreach ($n in $netLogAnalysis) {
+    $netLogErrorCount += @($n.Errors).Count
+}
+
+if ($blockFindings.Count -gt 0) {
+    Add-Finding 'Summary' 'Error' 'Final conclusion: one or more URLs returned an iboss block page.'
+} elseif ($errorFindings.Count -gt 0) {
+    Add-Finding 'Summary' 'Error' ('Final conclusion: {0} error finding(s) detected.' -f $errorFindings.Count)
+} elseif ($harFailedCount -gt 0 -or $netLogErrorCount -gt 0) {
+    Add-Finding 'Summary' 'Warn' ('Final conclusion: no iboss block page, but {0} failed HAR URL/resource(s) and {1} Network log error(s) detected.' -f $harFailedCount, $netLogErrorCount)
+} else {
+    Add-Finding 'Summary' 'OK' 'Final conclusion: no blocking error detected by current checks.'
+}
+
+$report = [ordered]@{
+    RunId             = $script:RunId
+    RunDir            = $script:RunDir
+    ScriptDir         = $script:ScriptDir
+    GeneratedAt       = (Get-Date).ToUniversalTime().ToString('o')
+    Targets           = @($targets)
+    NslookupIo        = $nslookupIo
+    DnsResults        = @($dnsResults)
+    PacResults        = @($pacResults)
+    HttpResults       = @($httpResults)
+    CertificateChecks = @($certResults)
+    SslLabsChecks     = @($sslResults)
+    PacketAnalysis    = $packetAnalysis
+    HarAnalysis       = $harAnalysis
+    AccessResults     = @($accessResults)
+    NetLogAnalysis    = @($netLogAnalysis)
+    Findings          = @($script:Findings)
+}
+
+$reportPath = Join-Path $script:RunDir 'full_report.json'
+Save-Json -Object $report -Path $reportPath | Out-Null
+$htmlPath = Join-Path $script:RunDir 'summary.html'
+New-HtmlSummary -Path $htmlPath -Report $report
+
+$files = @(Get-ChildItem -LiteralPath $script:RunDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+    [pscustomobject][ordered]@{
+        RelativePath = $_.FullName.Substring($script:RunDir.Length).TrimStart('\', '/')
+        FullPath     = $_.FullName
+        Length       = $_.Length
+    }
+})
+
+$manifest = [ordered]@{
+    RunId             = $script:RunId
+    ScriptDir         = $script:ScriptDir
+    BaseDir           = $script:ScriptDir
+    RunDir            = $script:RunDir
+    CreatedAt         = $report.GeneratedAt
+    TimestampFormat   = 'yyyyMMdd_HHmmss_fff'
+    ProfileDirAllowed = $false
+    ProfileDirCreated = $false
+    GeneratedFiles    = $files
+}
+
+Save-Json -Object $manifest -Path (Join-Path $script:RunDir 'manifest.json') | Out-Null
+
+Write-RunLog -Level OK -Message ('Full report: {0}' -f $reportPath)
+Write-RunLog -Level OK -Message ('HTML summary: {0}' -f $htmlPath)
+Write-RunLog -Level OK -Message 'Run finished.'
+
+Write-Host ''
+Write-Host ('Run directory : {0}' -f $script:RunDir) -ForegroundColor Cyan
+Write-Host ('Full report   : {0}' -f $reportPath) -ForegroundColor Cyan
+Write-Host ('HTML summary  : {0}' -f $htmlPath) -ForegroundColor Cyan
